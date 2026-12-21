@@ -1,0 +1,1408 @@
+//! Application state and input. Nothing here waits on the network: tasks do,
+//! and report back through channels.
+
+use crate::{
+    k8s::{
+        actions::{Action, Edit, Subject, begin_edit, perform},
+        client::{self, Connection},
+        describe,
+        discover::discover,
+        kinds::Kind,
+        logs::{self, LogEvent, Target},
+        relations,
+        watch::{Scope, Update, Watcher},
+    },
+    logview::LogView,
+    store::{Cell, Filter, Health, Key, Op, Row, Sort, SortBy, Table, contains},
+    yaml,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use kube::{Client, config::Kubeconfig};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc::Sender, task::JoinHandle};
+
+/// How long a watch outlives its view, so going back is instant.
+const KEEP_WATCH: Duration = Duration::from_secs(120);
+const MAX_HISTORY: usize = 50;
+
+pub enum Msg {
+    Connected(u64, Result<Connection, String>),
+    Healthy(u64, bool),
+    Discovered(u64, Result<Vec<Kind>, String>),
+    Doc(u64, Result<DocContent, String>),
+    Acted(Result<String, String>),
+    EditReady(u64, Result<Edit, String>),
+    /// The server's dry run of an edit.
+    Checked(u64, Result<String, String>),
+    Saved(u64, Result<String, String>),
+}
+
+pub enum DocContent {
+    Object(Value),
+    Text(Vec<String>),
+}
+
+pub enum Link {
+    Connecting,
+    Up(Client, String),
+    Down(String),
+}
+
+pub struct Watch {
+    pub id: u64,
+    pub table: Table,
+    pub error: Option<String>,
+    task: Option<JoinHandle<()>>,
+    last_used: Instant,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(t) = &self.task {
+            t.abort();
+        }
+    }
+}
+
+pub struct TableView {
+    pub scope: Scope,
+    /// Where a drill-down came from, e.g. `service/web`.
+    pub from: Option<String>,
+    pub filter: String,
+    pub sort: Sort,
+    pub rows: Vec<Arc<Row>>,
+    pub cursor: usize,
+    pub offset: usize,
+    pub wide: bool,
+    /// Column widths only grow while scrolling, so the layout doesn't jitter.
+    pub widths: Vec<usize>,
+    /// The highlighted object. Unset until the user moves, so the cursor stays on top while loading.
+    selected: Option<Key>,
+    built: Option<(u64, u64)>,
+}
+
+impl TableView {
+    fn new(scope: Scope, from: Option<String>) -> Self {
+        let sort = match scope.kind {
+            Kind::Events => Sort { by: SortBy::Cell(0), desc: false },
+            _ => Sort { by: SortBy::Namespace, desc: false },
+        };
+        TableView {
+            scope,
+            from,
+            sort,
+            filter: String::new(),
+            rows: vec![],
+            cursor: 0,
+            offset: 0,
+            wide: false,
+            widths: vec![],
+            selected: None,
+            built: None,
+        }
+    }
+
+    fn rebuild(&mut self, watch: &Watch) {
+        let stamp = Some((watch.id, watch.table.version));
+        if self.built == stamp {
+            return;
+        }
+        self.built = stamp;
+        self.rows = watch.table.select(&Filter::parse(&self.filter), self.sort);
+        // Follow the selected object, not its position.
+        if let Some((ns, name)) = &self.selected
+            && let Some(i) = self.rows.iter().position(|r| r.name == *name && r.ns == *ns)
+        {
+            self.cursor = i;
+        }
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn invalidate(&mut self) {
+        self.built = None;
+        self.widths.clear();
+    }
+
+    fn move_to(&mut self, i: usize) {
+        self.cursor = i.min(self.rows.len().saturating_sub(1));
+        self.selected = self.rows.get(self.cursor).map(|r| r.key());
+    }
+
+    /// Indexes into the kind's column list that are visible now.
+    pub fn columns(&self) -> Vec<(usize, &'static str)> {
+        let all = self.scope.kind.info().columns.iter().enumerate();
+        all.filter_map(|(i, c)| match c.strip_prefix('+') {
+            Some(c) => self.wide.then_some((i, c)),
+            None => Some((i, *c)),
+        })
+        .collect()
+    }
+
+    pub fn shows_namespace(&self) -> bool {
+        self.scope.kind.info().namespaced && self.scope.ns.is_none()
+    }
+
+    fn sortable(&self) -> Vec<SortBy> {
+        let ns = self.shows_namespace().then_some(SortBy::Namespace);
+        let cells = self.columns().into_iter().map(|(i, _)| SortBy::Cell(i));
+        ns.into_iter().chain([SortBy::Name]).chain(cells).chain([SortBy::Age]).collect()
+    }
+
+    fn sort_by(&mut self, by: SortBy) {
+        self.sort = Sort { by, desc: self.sort.by == by && !self.sort.desc };
+        self.invalidate();
+    }
+
+    fn sort_by_column(&mut self, names: &[&str]) {
+        if let Some((i, _)) = self.columns().into_iter().find(|(_, c)| names.contains(c)) {
+            self.sort_by(SortBy::Cell(i));
+        }
+    }
+}
+
+/// YAML or a description of one object.
+pub struct DocView {
+    pub subject: Subject,
+    pub describe: bool,
+    pub lines: Vec<String>,
+    pub error: Option<String>,
+    pub loaded: bool,
+    pub offset: usize,
+    pub hoffset: usize,
+    pub search: String,
+    pub reveal: bool,
+    object: Option<Value>,
+    managed_fields: bool,
+    id: u64,
+}
+
+impl DocView {
+    fn render(&mut self) {
+        if let Some(o) = &self.object {
+            self.lines = yaml::render(o, self.managed_fields, self.reveal);
+        }
+        self.offset = self.offset.min(self.lines.len().saturating_sub(1));
+    }
+
+    fn find(&mut self, forward: bool, include_current: bool) {
+        let (n, needle) = (self.lines.len(), self.search.to_lowercase());
+        if n == 0 || needle.is_empty() {
+            return;
+        }
+        let first = usize::from(!include_current);
+        let hit = (first..=n)
+            .map(|d| (self.offset + if forward { d } else { n - d }) % n)
+            .find(|i| contains(&self.lines[*i], &needle));
+        self.offset = hit.unwrap_or(self.offset);
+    }
+}
+
+pub enum Check {
+    Running,
+    Passed,
+    Failed(String),
+    Saving,
+}
+
+/// An edited object, shown as a diff before anything is sent.
+pub struct Review {
+    pub edit: Edit,
+    pub lines: Vec<String>,
+    pub check: Check,
+    pub offset: usize,
+    edited: Option<Value>,
+    id: u64,
+}
+
+pub enum Page {
+    Table(TableView),
+    Doc(DocView),
+    Logs(LogView),
+    Review(Review),
+}
+
+pub enum Mode {
+    Normal,
+    Command(String),
+    Search(String),
+    Help,
+    /// Waiting for a yes. Deletions that take much more with them need the name typed out.
+    Confirm {
+        subject: Subject,
+        action: Action,
+        typed: Option<String>,
+    },
+    Scale(Subject, String),
+}
+
+/// Something that needs the terminal to itself.
+pub enum Suspend {
+    Edit(Edit),
+    Shell(Vec<String>),
+}
+
+pub struct App {
+    kubeconfig: Kubeconfig,
+    pub kubeconfig_path: Option<PathBuf>,
+    pub read_only: bool,
+    pub context: String,
+    pub ns: Option<String>,
+    pub link: Link,
+    pub link_since: Instant,
+    /// The API server stopped answering, so what is on screen may be old.
+    pub stalled: bool,
+    monitor: Option<JoinHandle<()>>,
+    /// Resources beyond the built-in ones. `None` until discovery finishes.
+    custom: Option<Vec<Kind>>,
+    pub watches: HashMap<Scope, Watch>,
+    pub pages: Vec<Page>,
+    pub mode: Mode,
+    pub flash: Option<(String, Health, Instant)>,
+    pub suspend: Option<Suspend>,
+    /// Body height from the last draw, used for paging.
+    pub height: usize,
+    pub quit: bool,
+    next_id: u64,
+    link_id: u64,
+    out: Senders,
+}
+
+#[derive(Clone)]
+pub struct Senders {
+    pub msg: Sender<Msg>,
+    pub watch: Sender<(u64, Update)>,
+    pub logs: Sender<(u64, LogEvent)>,
+}
+
+fn by_name(name: &str) -> Option<String> {
+    Some(format!("metadata.name={name}"))
+}
+
+impl App {
+    pub fn new(kubeconfig: Kubeconfig, out: Senders) -> Self {
+        App {
+            kubeconfig,
+            kubeconfig_path: None,
+            read_only: false,
+            context: String::new(),
+            ns: None,
+            link: Link::Down("not connected".into()),
+            link_since: Instant::now(),
+            stalled: false,
+            monitor: None,
+            custom: None,
+            watches: HashMap::new(),
+            pages: vec![],
+            mode: Mode::Normal,
+            flash: None,
+            suspend: None,
+            height: 1,
+            quit: false,
+            next_id: 0,
+            link_id: 0,
+            out,
+        }
+    }
+
+    pub fn default_context(&self) -> Option<String> {
+        self.kubeconfig.current_context.clone().filter(|c| !c.is_empty())
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Runs a task that ends by sending one message.
+    fn spawn(&self, task: impl Future<Output = Msg> + Send + 'static) {
+        let tx = self.out.msg.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(task.await).await;
+        });
+    }
+
+    /// Connects to `context` and forgets everything from the previous one.
+    /// The kubeconfig file itself is never modified.
+    pub fn switch_context(&mut self, context: &str) {
+        let Some(found) = self.kubeconfig.contexts.iter().find(|c| c.name == context) else {
+            return self.flash(format!("no context named '{context}'"));
+        };
+        let ns = found.context.as_ref().and_then(|c| c.namespace.clone());
+        self.ns = Some(ns.filter(|n| !n.is_empty()).unwrap_or_else(|| "default".into()));
+        self.context = context.into();
+        self.watches.clear();
+        self.pages.clear();
+        self.connect();
+    }
+
+    fn connect(&mut self) {
+        if let Some(m) = self.monitor.take() {
+            m.abort();
+        }
+        self.stalled = false;
+        self.custom = None;
+        self.link = Link::Connecting;
+        self.link_since = Instant::now();
+        self.link_id = self.id();
+        let (id, config, context) = (self.link_id, self.kubeconfig.clone(), self.context.clone());
+        self.spawn(async move {
+            let result = client::connect(config, context).await;
+            Msg::Connected(id, result.map_err(|e| client::explain(e.as_ref())))
+        });
+    }
+
+    fn connected(&mut self, c: Connection) {
+        let (id, client, tx) = (self.link_id, c.client.clone(), self.out.msg.clone());
+        self.monitor = Some(tokio::spawn(async move {
+            let mut healthy = true;
+            loop {
+                healthy = client::health_change(&client, healthy).await;
+                if tx.send(Msg::Healthy(id, healthy)).await.is_err() {
+                    return;
+                }
+            }
+        }));
+        let client = c.client.clone();
+        self.spawn(async move { Msg::Discovered(id, discover(client).await.map_err(|e| client::explain(&e))) });
+        self.link = Link::Up(c.client, c.version);
+        self.ensure_watch();
+    }
+
+    pub fn open(&mut self, scope: Scope, from: Option<String>) {
+        // A log view keeps its streams open, so don't leave one behind.
+        if matches!(self.pages.last(), Some(Page::Logs(_))) {
+            self.pages.pop();
+        }
+        if let Some(Page::Table(v)) = self.pages.last_mut() {
+            if v.scope == scope {
+                return self.ensure_watch();
+            }
+            // Hidden pages rebuild when shown again; don't pin their rows.
+            v.rows = vec![];
+            v.invalidate();
+        }
+        self.push(Page::Table(TableView::new(scope, from)));
+        self.ensure_watch();
+    }
+
+    fn push(&mut self, page: Page) {
+        if self.pages.len() >= MAX_HISTORY {
+            self.pages.remove(0);
+        }
+        self.pages.push(page);
+    }
+
+    /// Makes sure the visible table has a running watch.
+    fn ensure_watch(&mut self) {
+        let Some(Page::Table(v)) = self.pages.last() else { return };
+        let scope = v.scope.clone();
+        if let Some(w) = self.watches.get_mut(&scope) {
+            w.last_used = Instant::now();
+            return;
+        }
+        let id = self.id();
+        let mut table = Table::default();
+        let task = if scope.kind == Kind::Contexts {
+            table.apply(self.context_rows());
+            None
+        } else {
+            let Link::Up(client, _) = &self.link else { return };
+            let w = Watcher { client: client.clone(), scope: scope.clone(), id, tx: self.out.watch.clone() };
+            Some(tokio::spawn(scope.kind.watch(w)))
+        };
+        self.watches.insert(scope, Watch { id, table, error: None, task, last_used: Instant::now() });
+    }
+
+    /// Starts every watch again over fresh connections. Rows stay until the new listing replaces them.
+    fn restart_watches(&mut self) {
+        let Link::Up(client, _) = &self.link else { return };
+        for (scope, w) in &mut self.watches {
+            let Some(old) = w.task.take() else { continue };
+            old.abort();
+            self.next_id += 1;
+            w.id = self.next_id;
+            let watcher =
+                Watcher { client: client.clone(), scope: scope.clone(), id: w.id, tx: self.out.watch.clone() };
+            w.task = Some(tokio::spawn(scope.kind.watch(watcher)));
+        }
+    }
+
+    fn context_rows(&self) -> Vec<Op> {
+        let rows = self.kubeconfig.contexts.iter().map(|c| {
+            let ctx = c.context.as_ref();
+            let text = |s: Option<&str>| Cell::Text(s.unwrap_or("").into());
+            Op::Put(Row {
+                ns: "".into(),
+                name: c.name.as_str().into(),
+                created: 0,
+                cells: Box::new([
+                    text(ctx.map(|c| c.cluster.as_str())),
+                    text(ctx.and_then(|c| c.namespace.as_deref())),
+                ]),
+                health: if c.name == self.context { Health::Good } else { Health::Normal },
+                target: None,
+            })
+        });
+        rows.chain([Op::Synced]).collect()
+    }
+
+    pub fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Connected(id, result) if id == self.link_id => match result {
+                Ok(c) => self.connected(c),
+                Err(e) => self.link = Link::Down(e),
+            },
+            Msg::Healthy(id, ok) if id == self.link_id => {
+                self.stalled = !ok;
+                if ok {
+                    self.restart_watches();
+                }
+            }
+            Msg::Discovered(id, result) if id == self.link_id => {
+                self.custom = Some(result.unwrap_or_else(|e| {
+                    self.flash(format!("could not look up custom resources: {e}"));
+                    vec![]
+                }));
+            }
+            Msg::Connected(..) | Msg::Healthy(..) | Msg::Discovered(..) => {}
+            Msg::Doc(id, result) => {
+                let docs = self.pages.iter_mut().filter_map(|p| if let Page::Doc(d) = p { Some(d) } else { None });
+                let Some(d) = docs.into_iter().find(|d| d.id == id) else { return };
+                d.loaded = true;
+                d.error = None;
+                match result {
+                    Ok(DocContent::Object(o)) => d.object = Some(o),
+                    Ok(DocContent::Text(lines)) => d.lines = lines,
+                    Err(e) => d.error = Some(e),
+                }
+                d.render();
+            }
+            Msg::Acted(result) => self.report(result),
+            Msg::EditReady(id, result) if id == self.link_id => match result {
+                Ok(edit) => self.suspend = Some(Suspend::Edit(edit)),
+                Err(e) => self.report(Err(e)),
+            },
+            Msg::EditReady(..) => {}
+            Msg::Checked(id, result) => {
+                if let Some(Page::Review(r)) = self.pages.last_mut()
+                    && r.id == id
+                {
+                    r.check = result.map_or_else(Check::Failed, |_| Check::Passed);
+                }
+            }
+            Msg::Saved(id, result) => {
+                let ours = matches!(self.pages.last(), Some(Page::Review(r)) if r.id == id);
+                match (result, self.pages.last_mut()) {
+                    (Err(e), Some(Page::Review(r))) if ours => r.check = Check::Failed(e),
+                    (Ok(text), _) if ours => {
+                        self.pages.pop();
+                        self.ensure_watch();
+                        self.load_doc();
+                        self.report(Ok(text));
+                    }
+                    (result, _) => self.report(result),
+                }
+            }
+        }
+    }
+
+    pub fn on_update(&mut self, id: u64, update: Update) {
+        // Ids are unique, so late messages from a dropped watch find nothing.
+        let Some(w) = self.watches.values_mut().find(|w| w.id == id) else { return };
+        match update {
+            Update::Ops(ops) => {
+                w.table.apply(ops);
+                w.error = None;
+            }
+            Update::Error(e) => w.error = Some(e),
+        }
+    }
+
+    pub fn on_log(&mut self, id: u64, event: LogEvent) {
+        if let Some(Page::Logs(v)) = self.pages.last_mut()
+            && v.id == id
+        {
+            v.on_event(event);
+        }
+    }
+
+    pub fn on_tick(&mut self) {
+        if let Some(Page::Table(v)) = self.pages.last()
+            && let Some(w) = self.watches.get_mut(&v.scope)
+        {
+            w.last_used = Instant::now();
+        }
+        self.watches.retain(|_, w| w.last_used.elapsed() < KEEP_WATCH);
+        if self.flash.as_ref().is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(8)) {
+            self.flash = None;
+        }
+    }
+
+    /// Brings the visible table up to date. Called once per frame, however many changes arrived.
+    pub fn prepare(&mut self) {
+        if let Some(Page::Table(v)) = self.pages.last_mut()
+            && let Some(w) = self.watches.get(&v.scope)
+        {
+            v.rebuild(w);
+        }
+    }
+
+    pub fn flash(&mut self, text: impl Into<String>) {
+        self.flash = Some((text.into(), Health::Normal, Instant::now()));
+    }
+
+    fn report(&mut self, result: Result<String, String>) {
+        let (text, health) = match result {
+            Ok(t) => (t, Health::Good),
+            Err(e) => (e, Health::Bad),
+        };
+        self.flash = Some((text, health, Instant::now()));
+    }
+
+    /// The client, if changing the cluster is allowed right now.
+    fn writer(&mut self) -> Option<Client> {
+        if self.read_only {
+            self.flash("read-only mode: changes are disabled");
+            return None;
+        }
+        self.reader()
+    }
+
+    fn reader(&mut self) -> Option<Client> {
+        if let Link::Up(client, _) = &self.link {
+            return Some(client.clone());
+        }
+        self.flash("not connected");
+        None
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        self.flash = None;
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Command(mut text) => match key.code {
+                KeyCode::Enter => self.run_command(text.trim()),
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Right => {
+                    text = self.complete(&text).map_or(text, String::from);
+                    self.mode = Mode::Command(text);
+                }
+                code => {
+                    // Backspace on an empty prompt closes it.
+                    if edit(&mut text, code, ctrl) {
+                        self.mode = Mode::Command(text);
+                    }
+                }
+            },
+            Mode::Search(mut text) => match key.code {
+                KeyCode::Enter => self.submit_search(&text),
+                KeyCode::Esc => self.set_search(""),
+                code => {
+                    if edit(&mut text, code, ctrl) {
+                        self.set_search(&text);
+                        self.mode = Mode::Search(text);
+                    }
+                }
+            },
+            Mode::Confirm { subject, action, typed } => match (key.code, typed) {
+                (KeyCode::Esc, _) | (KeyCode::Char('n'), None) => self.flash("cancelled"),
+                (KeyCode::Char('y'), None) => self.act(subject, action),
+                (KeyCode::Enter, Some(t)) if t == subject.name => self.act(subject, action),
+                (code, Some(mut t)) => {
+                    edit(&mut t, code, ctrl);
+                    self.mode = Mode::Confirm { subject, action, typed: Some(t) };
+                }
+                (_, None) => self.mode = Mode::Confirm { subject, action, typed: None },
+            },
+            Mode::Scale(subject, mut text) => match (key.code, text.parse()) {
+                (KeyCode::Esc, _) => self.flash("cancelled"),
+                (KeyCode::Enter, Ok(n)) => self.act(subject, Action::Scale(n)),
+                (code, _) => {
+                    if !matches!(code, KeyCode::Char(c) if !c.is_ascii_digit()) {
+                        edit(&mut text, code, ctrl);
+                    }
+                    self.mode = Mode::Scale(subject, text);
+                }
+            },
+            Mode::Help => {}
+            Mode::Normal => self.on_normal_key(key.code, ctrl),
+        }
+    }
+
+    pub fn on_paste(&mut self, text: &str) {
+        let clean = || text.chars().filter(|c| !c.is_control());
+        match &mut self.mode {
+            Mode::Command(t) => t.extend(clean()),
+            Mode::Search(t) => {
+                t.extend(clean());
+                let t = t.clone();
+                self.set_search(&t);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_search(&mut self, text: &str) {
+        match self.pages.last_mut() {
+            Some(Page::Table(v)) => {
+                // `-l` is a server-side selector and only applies on Enter.
+                v.filter = if text.starts_with('-') { String::new() } else { text.into() };
+                v.invalidate();
+            }
+            Some(Page::Doc(d)) => {
+                d.search = text.into();
+                d.find(true, true);
+            }
+            Some(Page::Logs(l)) => l.set_filter(text),
+            Some(Page::Review(_)) | None => {}
+        }
+    }
+
+    fn submit_search(&mut self, text: &str) {
+        let Some(Page::Table(v)) = self.pages.last() else { return };
+        let Some(labels) = text.strip_prefix("-l").map(str::trim).filter(|l| !l.is_empty()) else { return };
+        if matches!(v.scope.kind, Kind::Contexts | Kind::Relations | Kind::Containers) {
+            return self.flash("these have no labels");
+        }
+        let mut scope = v.scope.clone();
+        scope.labels = Some(match &scope.labels {
+            Some(old) => format!("{old},{labels}"),
+            None => labels.into(),
+        });
+        self.open(scope, Some(format!("-l {labels}")));
+    }
+
+    fn find_kind(&self, name: &str) -> Option<Kind> {
+        let lower = name.to_lowercase();
+        let custom = || self.custom.iter().flatten().copied();
+        Kind::parse(name)
+            .or_else(|| custom().find(|k| k.info().title == lower))
+            .or_else(|| custom().find(|k| k.info().aliases.contains(&lower.as_str())))
+    }
+
+    fn resolve(&self, group: &str, api_kind: &str) -> Option<Kind> {
+        let same = |k: &Kind| k.info().group == group && k.info().api_kind == api_kind;
+        Kind::from_api(group, api_kind).or_else(|| self.custom.iter().flatten().copied().find(same))
+    }
+
+    /// The first resource name that starts with `text`.
+    pub fn complete(&self, text: &str) -> Option<&'static str> {
+        if text.is_empty() {
+            return None;
+        }
+        let all = Kind::ALL.into_iter().chain(self.custom.iter().flatten().copied());
+        all.map(|k| k.info().title).find(|t| t.starts_with(&text.to_lowercase()))
+    }
+
+    fn run_command(&mut self, text: &str) {
+        let mut words = text.split_whitespace();
+        let Some(cmd) = words.next() else { return };
+        let arg = words.next();
+        if matches!(cmd, "q" | "q!" | "quit" | "exit") {
+            self.quit = true;
+            return;
+        }
+        match (self.find_kind(cmd), arg) {
+            (Some(Kind::Contexts), Some(name)) => {
+                self.switch_context(name);
+                if self.pages.is_empty() {
+                    self.open(Scope::new(Kind::Pods, self.ns.clone()), None);
+                }
+            }
+            (Some(Kind::Namespaces), Some(ns)) => self.use_namespace(ns),
+            (Some(kind), arg) => {
+                if let Some(ns) = arg {
+                    self.ns = namespace_arg(ns);
+                }
+                self.open(Scope::new(kind, self.ns.clone()), None);
+            }
+            (None, _) if self.custom.is_none() => self.flash("still looking up custom resources, try again"),
+            (None, _) => self.flash(format!("the cluster has no resource called '{cmd}'")),
+        }
+    }
+
+    /// Switches namespace and stays on the current kind if that makes sense.
+    fn use_namespace(&mut self, ns: &str) {
+        self.ns = namespace_arg(ns);
+        let kind = match self.pages.last() {
+            Some(Page::Table(v)) if v.scope.kind.info().namespaced && v.scope.kind != Kind::Containers => v.scope.kind,
+            _ => Kind::Pods,
+        };
+        self.open(Scope::new(kind, self.ns.clone()), None);
+    }
+
+    fn back(&mut self) {
+        match self.pages.last_mut() {
+            Some(Page::Table(v)) if !v.filter.is_empty() => {
+                v.filter.clear();
+                return v.invalidate();
+            }
+            Some(Page::Logs(l)) if !l.filter.is_empty() => return l.set_filter(""),
+            Some(Page::Review(Review { check: Check::Saving, .. })) => return,
+            Some(Page::Review(_)) => self.flash("edit discarded"),
+            _ => {}
+        }
+        if self.pages.len() > 1 {
+            self.pages.pop();
+            self.ensure_watch();
+        }
+    }
+
+    fn on_normal_key(&mut self, code: KeyCode, ctrl: bool) {
+        // A pending edit must be finished or discarded first.
+        let review = matches!(self.pages.last(), Some(Page::Review(_)));
+        match code {
+            KeyCode::Char(':') if !review => return self.mode = Mode::Command(String::new()),
+            KeyCode::Char('/') if !review => return self.mode = Mode::Search(String::new()),
+            KeyCode::Char('?') => return self.mode = Mode::Help,
+            KeyCode::Esc | KeyCode::Char('q') => return self.back(),
+            _ => {}
+        }
+        let page = self.height.max(1);
+        let (at, len) = match self.pages.last() {
+            Some(Page::Table(v)) => (v.cursor, v.rows.len()),
+            Some(Page::Doc(d)) => (d.offset, d.lines.len()),
+            Some(Page::Logs(l)) => (l.top, l.buffer.len()),
+            Some(Page::Review(r)) => (r.offset, r.lines.len()),
+            None => return,
+        };
+        let target = match code {
+            KeyCode::Down | KeyCode::Char('j') => Some(at + 1),
+            KeyCode::Up | KeyCode::Char('k') => Some(at.saturating_sub(1)),
+            KeyCode::PageDown => Some(at + page),
+            KeyCode::Char('f') if ctrl => Some(at + page),
+            KeyCode::PageUp => Some(at.saturating_sub(page)),
+            KeyCode::Char('b') if ctrl => Some(at.saturating_sub(page)),
+            KeyCode::Home | KeyCode::Char('g') => Some(0),
+            KeyCode::End | KeyCode::Char('G') => Some(len),
+            _ => None,
+        };
+        match (self.pages.last_mut(), target) {
+            (Some(Page::Table(v)), Some(t)) => v.move_to(t),
+            (Some(Page::Doc(d)), Some(t)) => d.offset = t.min(len.saturating_sub(page)),
+            (Some(Page::Logs(l)), Some(t)) => l.scroll_to(t, page),
+            (Some(Page::Review(r)), Some(t)) => r.offset = t.min(len.saturating_sub(page)),
+            (Some(Page::Table(_)), None) => self.on_table_key(code, ctrl),
+            (Some(Page::Doc(_)), None) => self.on_doc_key(code, ctrl),
+            (Some(Page::Logs(_)), None) => self.on_log_key(code),
+            (Some(Page::Review(_)), None) => self.on_review_key(code),
+            (None, _) => {}
+        }
+    }
+
+    fn on_table_key(&mut self, code: KeyCode, ctrl: bool) {
+        let Some(Page::Table(v)) = self.pages.last_mut() else { return };
+        match code {
+            KeyCode::Char('w') if ctrl => {
+                v.wide = !v.wide;
+                v.widths.clear();
+            }
+            KeyCode::Char('r') if ctrl => {
+                let scope = v.scope.clone();
+                if matches!(self.link, Link::Down(_)) && !self.context.is_empty() {
+                    return self.connect();
+                }
+                self.watches.remove(&scope);
+                self.ensure_watch();
+                self.flash("reloading");
+            }
+            KeyCode::Char('d') if ctrl => self.ask_delete(),
+            _ if ctrl => {}
+            KeyCode::Enter => self.drill(),
+            KeyCode::Char('y') => self.open_doc(false),
+            KeyCode::Char('d') => self.open_doc(true),
+            KeyCode::Char('e') => self.start_edit(),
+            KeyCode::Char('l') => self.open_logs(false),
+            KeyCode::Char('p') => self.open_logs(true),
+            KeyCode::Char('r') => self.ask_restart(),
+            KeyCode::Char('s') => self.scale_or_shell(),
+            KeyCode::Char('J') => self.open_relations(),
+            KeyCode::Char('0') => self.use_namespace("all"),
+            KeyCode::Char('N') => v.sort_by(SortBy::Name),
+            KeyCode::Char('A') => v.sort_by(SortBy::Age),
+            KeyCode::Char('P') => v.sort_by(SortBy::Namespace),
+            KeyCode::Char('S') => v.sort_by_column(&["STATUS", "STATE", "TYPE"]),
+            KeyCode::Char('R') => v.sort_by_column(&["READY"]),
+            KeyCode::Char('T') => v.sort_by_column(&["RESTARTS"]),
+            KeyCode::Char('O') => v.sort_by_column(&["NODE"]),
+            KeyCode::Char('I') => v.sort_by_column(&["IP", "INTERNAL-IP"]),
+            KeyCode::Char(c @ ('<' | '>')) => {
+                let cols = v.sortable();
+                let i = cols.iter().position(|c| *c == v.sort.by).unwrap_or(0);
+                let step = if c == '>' { 1 } else { cols.len() - 1 };
+                v.sort_by(cols[(i + step) % cols.len()]);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_doc_key(&mut self, code: KeyCode, ctrl: bool) {
+        let Some(Page::Doc(d)) = self.pages.last_mut() else { return };
+        match code {
+            KeyCode::Right => d.hoffset += 8,
+            KeyCode::Left => d.hoffset = d.hoffset.saturating_sub(8),
+            KeyCode::Char('n') => d.find(true, false),
+            KeyCode::Char('N') => d.find(false, false),
+            KeyCode::Char('m') if !d.describe => {
+                d.managed_fields = !d.managed_fields;
+                d.render();
+            }
+            KeyCode::Char('x') if !d.describe && d.subject.kind == Kind::Secrets => {
+                d.reveal = !d.reveal;
+                d.render();
+            }
+            KeyCode::Char('e') => self.start_edit(),
+            KeyCode::Char('r') if ctrl => self.load_doc(),
+            _ => {}
+        }
+    }
+
+    fn on_log_key(&mut self, code: KeyCode) {
+        let Some(Page::Logs(l)) = self.pages.last_mut() else { return };
+        match code {
+            KeyCode::Right => l.hoffset += 16,
+            KeyCode::Left => l.hoffset = l.hoffset.saturating_sub(16),
+            KeyCode::Char('s') => l.follow = !l.follow,
+            KeyCode::Char('w') => (l.wrap, l.hoffset) = (!l.wrap, 0),
+            KeyCode::Char('t') => l.timestamps = !l.timestamps,
+            KeyCode::Char('p') => {
+                let target = Target { previous: !l.target.previous, ..l.target.clone() };
+                let title = l.title.clone();
+                self.pages.pop();
+                self.start_logs(title, target);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_review_key(&mut self, code: KeyCode) {
+        let Some(Page::Review(r)) = self.pages.last_mut() else { return };
+        match (code, &r.check) {
+            (KeyCode::Char('e'), Check::Passed | Check::Failed(_)) => {
+                if let Some(Page::Review(r)) = self.pages.pop() {
+                    self.suspend = Some(Suspend::Edit(r.edit));
+                }
+            }
+            (KeyCode::Char('y'), Check::Passed) => {
+                let Some(edited) = r.edited.clone() else { return };
+                let (id, request) = (r.id, r.edit.request());
+                let Some(client) = self.writer() else { return };
+                if let Some(Page::Review(r)) = self.pages.last_mut() {
+                    r.check = Check::Saving;
+                }
+                self.spawn(async move { Msg::Saved(id, request.send(client, edited, false).await) });
+            }
+            _ => {}
+        }
+    }
+
+    fn current_row(&self) -> Option<(Kind, Arc<Row>)> {
+        match self.pages.last()? {
+            Page::Table(v) => Some((v.scope.kind, v.rows.get(v.cursor)?.clone())),
+            _ => None,
+        }
+    }
+
+    fn row_link(&self, row: &Row) -> Option<(Kind, relations::Link)> {
+        let link: relations::Link = serde_json::from_str(row.target.as_deref()?).ok()?;
+        Some((self.resolve(&link.group, &link.kind)?, link))
+    }
+
+    /// The single object that keys like `y` and `d` act on.
+    fn subject(&self) -> Option<Subject> {
+        if let Some(Page::Doc(d)) = self.pages.last() {
+            return Some(d.subject.clone());
+        }
+        let (kind, row) = self.current_row()?;
+        match kind {
+            Kind::Contexts => None,
+            Kind::Relations => {
+                let (kind, link) = self.row_link(&row)?;
+                (!link.name.is_empty()).then_some(Subject { kind, ns: link.ns, name: link.name })
+            }
+            Kind::Containers => {
+                Some(Subject { kind: Kind::Pods, ns: row.ns.to_string(), name: self.container_pod()?.into() })
+            }
+            kind => Some(Subject { kind, ns: row.ns.to_string(), name: row.name.to_string() }),
+        }
+    }
+
+    /// The pod whose containers are on screen.
+    fn container_pod(&self) -> Option<&str> {
+        match self.pages.last()? {
+            Page::Table(v) if v.scope.kind == Kind::Containers => {
+                v.scope.fields.as_deref()?.strip_prefix("metadata.name=")
+            }
+            _ => None,
+        }
+    }
+
+    /// Enter: follow the resource to what it contains or selects.
+    fn drill(&mut self) {
+        let Some((kind, row)) = self.current_row() else { return };
+        let (name, ns) = (row.name.to_string(), Some(row.ns.to_string()));
+        let from = Some(format!("{}/{name}", kind.info().api_kind.to_lowercase()));
+        let target = row.target.as_deref().map(String::from);
+        match kind {
+            Kind::Contexts => {
+                self.switch_context(&name);
+                self.open(Scope::new(Kind::Pods, self.ns.clone()), None);
+            }
+            Kind::Namespaces => {
+                self.ns = Some(name);
+                self.open(Scope::new(Kind::Pods, self.ns.clone()), None);
+            }
+            Kind::Nodes => {
+                let fields = Some(format!("spec.nodeName={name}"));
+                self.open(Scope { fields, ..Scope::new(Kind::Pods, None) }, from);
+            }
+            Kind::CronJobs => {
+                self.open(Scope { owner_uid: target, ..Scope::new(Kind::Jobs, ns) }, from);
+            }
+            Kind::Pods => {
+                self.open(Scope { fields: by_name(&name), ..Scope::new(Kind::Containers, ns) }, from);
+            }
+            Kind::Containers => self.open_logs(false),
+            Kind::Relations => {
+                let Some((kind, link)) = self.row_link(&row) else {
+                    return self.flash("this can't be opened");
+                };
+                let ns = Some(link.ns).filter(|n| !n.is_empty());
+                let fields = if link.name.is_empty() { link.fields } else { by_name(&link.name) };
+                let scope = Scope { labels: link.labels, fields, owner_uid: link.owner_uid, ..Scope::new(kind, ns) };
+                let from = match self.pages.last() {
+                    Some(Page::Table(v)) => v.from.clone(),
+                    _ => None,
+                };
+                self.open(scope, from);
+            }
+            Kind::Custom(i) if i.plural == "customresourcedefinitions" => match self.find_kind(&name) {
+                Some(kind) => self.open(Scope::new(kind, None), from),
+                None => self.flash(format!("{name} is not served by the cluster")),
+            },
+            Kind::Services
+            | Kind::Deployments
+            | Kind::ReplicaSets
+            | Kind::StatefulSets
+            | Kind::DaemonSets
+            | Kind::Jobs => match target {
+                Some(_) => self.open(Scope { labels: target, ..Scope::new(Kind::Pods, ns) }, from),
+                None => self.flash(format!("{name} has no pod selector")),
+            },
+            _ => self.open_doc(true),
+        }
+    }
+
+    fn open_relations(&mut self) {
+        let Some(s) = self.subject() else { return self.flash("select a single object first") };
+        let from = Some(format!("{}/{}", s.kind.info().api_kind.to_lowercase(), s.name));
+        let ns = Some(s.ns).filter(|n| !n.is_empty());
+        let scope = Scope { ns, fields: Some(s.name), source: Some(s.kind), ..Scope::new(Kind::Relations, None) };
+        self.open(scope, from);
+    }
+
+    fn open_doc(&mut self, describe: bool) {
+        let Some(subject) = self.subject() else { return self.flash("select a single object first") };
+        let id = self.id();
+        self.push(Page::Doc(DocView {
+            subject,
+            describe,
+            lines: vec![],
+            error: None,
+            loaded: false,
+            object: None,
+            offset: 0,
+            hoffset: 0,
+            search: String::new(),
+            reveal: false,
+            managed_fields: false,
+            id,
+        }));
+        self.load_doc();
+    }
+
+    /// Reads the visible document from the cluster (again).
+    fn load_doc(&mut self) {
+        let Some(Page::Doc(d)) = self.pages.last() else { return };
+        let (id, subject, describe) = (d.id, d.subject.clone(), d.describe);
+        let Some(client) = self.reader() else { return };
+        self.spawn(async move {
+            Msg::Doc(
+                id,
+                match describe {
+                    true => describe::describe(client, subject).await.map(DocContent::Text),
+                    false => yaml::fetch(client, &subject).await.map(DocContent::Object),
+                },
+            )
+        });
+    }
+
+    fn open_logs(&mut self, previous: bool) {
+        let Some((kind, row)) = self.current_row() else { return };
+        let mut target = Target { ns: row.ns.to_string(), labels: None, fields: None, container: None, previous };
+        let mut title = row.name.to_string();
+        match kind {
+            Kind::Pods => target.fields = by_name(&row.name),
+            Kind::Containers => {
+                let Some(pod) = self.container_pod() else { return };
+                title = format!("{pod}/{title}");
+                target.fields = by_name(pod);
+                target.container = Some(row.name.to_string());
+            }
+            Kind::Relations => match self.row_link(&row) {
+                Some((Kind::Pods, link)) if !link.ns.is_empty() => {
+                    target.ns = link.ns;
+                    target.labels = link.labels;
+                    target.fields = if link.name.is_empty() { link.fields } else { by_name(&link.name) };
+                }
+                _ => return self.flash("only pods have logs"),
+            },
+            Kind::Services
+            | Kind::Deployments
+            | Kind::ReplicaSets
+            | Kind::StatefulSets
+            | Kind::DaemonSets
+            | Kind::Jobs => match &row.target {
+                Some(labels) => {
+                    title = format!("{}/{title}", kind.info().api_kind.to_lowercase());
+                    target.labels = Some(labels.to_string());
+                }
+                None => return self.flash(format!("{title} has no pod selector")),
+            },
+            _ => return self.flash(format!("{} have no logs", kind.info().title)),
+        }
+        self.start_logs(title, target);
+    }
+
+    fn start_logs(&mut self, title: String, target: Target) {
+        let Some(client) = self.reader() else { return };
+        let id = self.id();
+        let out = logs::Output { id, tx: self.out.logs.clone() };
+        let task = tokio::spawn(logs::run(client, target.clone(), out));
+        self.push(Page::Logs(LogView::new(id, title, target, task)));
+    }
+
+    fn start_edit(&mut self) {
+        let Some(subject) = self.subject() else { return self.flash("select a single object first") };
+        let Some(client) = self.writer() else { return };
+        let (link, id) = (self.link_id, self.id());
+        self.spawn(async move { Msg::EditReady(link, begin_edit(client, subject, id).await) });
+    }
+
+    /// The editor closed: show what changed and have the server validate it.
+    pub fn edit_finished(&mut self, edit: Edit, result: Result<(), String>) {
+        if let Err(e) = result {
+            return self.report(Err(e));
+        }
+        let (edited, lines, check) = match edit.read() {
+            Ok(None) => return self.flash("no changes"),
+            Ok(Some(v)) => {
+                let after = yaml::to_text(&v).unwrap_or_default();
+                let diff = similar::TextDiff::from_lines(&edit.text, &after);
+                let text = diff.unified_diff().context_radius(3).to_string();
+                (Some(v), text.lines().map(String::from).collect(), Check::Running)
+            }
+            Err(e) => (None, vec![], Check::Failed(e)),
+        };
+        let id = self.id();
+        if let Some(edited) = edited.clone() {
+            let Some(client) = self.writer() else { return };
+            let request = edit.request();
+            self.spawn(async move { Msg::Checked(id, request.send(client, edited, true).await) });
+        }
+        self.push(Page::Review(Review { edit, lines, check, offset: 0, edited, id }));
+    }
+
+    fn act(&mut self, subject: Subject, action: Action) {
+        let Some(client) = self.writer() else { return };
+        self.spawn(async move { Msg::Acted(perform(client, subject, action).await) });
+    }
+
+    fn ask_delete(&mut self) {
+        let is_container = self.container_pod().is_some();
+        let Some(subject) = self.subject().filter(|_| !is_container) else {
+            return self.flash("this can't be deleted");
+        };
+        if self.writer().is_none() {
+            return;
+        }
+        let cascades =
+            matches!(subject.kind, Kind::Namespaces) || subject.kind.info().plural == "customresourcedefinitions";
+        self.mode = Mode::Confirm { subject, action: Action::Delete, typed: cascades.then(String::new) };
+    }
+
+    fn ask_restart(&mut self) {
+        let Some(subject) = self.subject() else { return };
+        if !matches!(subject.kind, Kind::Deployments | Kind::StatefulSets | Kind::DaemonSets) {
+            return self.flash("only deployments, statefulsets and daemonsets can be restarted");
+        }
+        if self.writer().is_some() {
+            self.mode = Mode::Confirm { subject, action: Action::Restart, typed: None };
+        }
+    }
+
+    fn scale_or_shell(&mut self) {
+        let Some((kind, row)) = self.current_row() else { return };
+        match kind {
+            Kind::Deployments | Kind::StatefulSets | Kind::ReplicaSets => {
+                let (Some(subject), Some(_)) = (self.subject(), self.writer()) else { return };
+                let now = if let Cell::Ratio(_, want) = row.cells[0] { want.to_string() } else { String::new() };
+                self.mode = Mode::Scale(subject, now);
+            }
+            Kind::Pods | Kind::Containers => {
+                let (Some(pod), Some(_)) = (self.subject(), self.writer()) else { return };
+                let mut args: Vec<String> = vec![];
+                if let Some(p) = &self.kubeconfig_path {
+                    args.extend(["--kubeconfig".into(), p.display().to_string()]);
+                }
+                args.extend(["--context", &self.context, "-n", &pod.ns, "exec", "-it", &pod.name].map(String::from));
+                if kind == Kind::Containers {
+                    args.extend(["-c".into(), row.name.to_string()]);
+                }
+                let shell = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
+                args.extend(["--", "sh", "-c", shell].map(String::from));
+                self.suspend = Some(Suspend::Shell(args));
+            }
+            _ => self.flash("s scales workloads and opens a shell in pods"),
+        }
+    }
+}
+
+fn namespace_arg(ns: &str) -> Option<String> {
+    (!matches!(ns, "all" | "*" | "-")).then(|| ns.into())
+}
+
+/// Returns false when the prompt should close.
+fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
+    match code {
+        KeyCode::Char('u') if ctrl => text.clear(),
+        KeyCode::Char('w') if ctrl => {
+            let end = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+            text.truncate(end);
+        }
+        KeyCode::Char(c) if !ctrl => text.push(c),
+        KeyCode::Backspace => return text.pop().is_some(),
+        _ => {}
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use tokio::sync::mpsc::channel;
+
+    fn pod(ns: &str, name: &str) -> Op {
+        let text = |s: &str| Cell::Text(s.into());
+        Op::Put(Row {
+            ns: ns.into(),
+            name: name.into(),
+            created: 1000,
+            cells: Box::new([Cell::Ratio(1, 1), text("Running"), Cell::Num(0), text("10.0.0.1"), text("node-1")]),
+            health: Health::Good,
+            target: None,
+        })
+    }
+
+    /// Looks connected, but points nowhere.
+    fn client() -> Client {
+        Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap()
+    }
+
+    fn app(kind: Kind, ops: Vec<Op>) -> App {
+        let mut a =
+            App::new(Kubeconfig::default(), Senders { msg: channel(8).0, watch: channel(8).0, logs: channel(8).0 });
+        a.link = Link::Up(client(), "v1".into());
+        show(&mut a, Scope::new(kind, None), ops);
+        a
+    }
+
+    fn show(a: &mut App, scope: Scope, ops: Vec<Op>) {
+        let mut table = Table::default();
+        table.apply(ops);
+        let id = a.id();
+        a.watches.insert(scope.clone(), Watch { id, table, error: None, task: None, last_used: Instant::now() });
+        a.open(scope, None);
+        a.prepare();
+    }
+
+    fn press(a: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+            a.prepare();
+        }
+    }
+
+    fn screen(a: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| crate::ui::draw(f, a, 1060)).unwrap();
+        t.backend().to_string()
+    }
+
+    fn current(a: &App) -> String {
+        a.current_row().unwrap().1.name.to_string()
+    }
+
+    fn scope(a: &App) -> Scope {
+        match a.pages.last() {
+            Some(Page::Table(v)) => v.scope.clone(),
+            _ => panic!("not a table"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_follows_the_object() {
+        let mut a = app(Kind::Pods, vec![pod("n", "b"), pod("n", "c"), Op::Synced]);
+        press(&mut a, "j");
+        assert_eq!(current(&a), "c");
+        let id = a.watches.values().next().unwrap().id;
+        a.on_update(id, Update::Ops(vec![pod("n", "a")]));
+        a.prepare();
+        assert_eq!(current(&a), "c");
+    }
+
+    #[tokio::test]
+    async fn filter_then_escape() {
+        let mut a = app(Kind::Pods, vec![pod("n", "api"), pod("n", "web"), Op::Synced]);
+        press(&mut a, "/web\n");
+        assert_eq!(current(&a), "web");
+        assert!(screen(&mut a, 100, 8).contains("[1/2]"));
+        press(&mut a, "\x1b");
+        assert!(screen(&mut a, 100, 8).contains("[2]"));
+    }
+
+    #[tokio::test]
+    async fn service_opens_its_pods_and_back() {
+        let svc = Op::Put(Row {
+            ns: "shop".into(),
+            name: "web".into(),
+            created: 0,
+            cells: vec![Cell::Text("".into()); 5].into(),
+            health: Health::Normal,
+            target: Some("app=web".into()),
+        });
+        let mut a = app(Kind::Services, vec![svc, Op::Synced]);
+        press(&mut a, "\n");
+        let s = scope(&a);
+        assert_eq!((s.kind, s.ns.as_deref(), s.labels.as_deref()), (Kind::Pods, Some("shop"), Some("app=web")));
+        assert!(screen(&mut a, 100, 8).contains("pods(shop) ← service/web"));
+        press(&mut a, "\x1b");
+        assert_eq!(scope(&a).kind, Kind::Services);
+    }
+
+    #[tokio::test]
+    async fn draws_at_any_size() {
+        let mut a = app(Kind::Pods, (0..500).map(|i| pod("shop", &format!("pod-{i:03}"))).collect());
+        let s = screen(&mut a, 100, 10);
+        assert!(s.contains("NAMESPACE") && s.contains("pod-000") && s.contains("60s"), "{s}");
+        press(&mut a, "G");
+        assert!(screen(&mut a, 100, 10).contains("pod-499"));
+        press(&mut a, "?");
+        for (w, h) in [(1, 1), (5, 3), (20, 5), (300, 80)] {
+            screen(&mut a, w, h);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_kind_draws() {
+        for kind in Kind::ALL {
+            let n = kind.info().columns.len();
+            let row = Op::Put(Row {
+                ns: "n".into(),
+                name: "x".into(),
+                created: 0,
+                cells: vec![Cell::Num(1); n].into(),
+                health: Health::Normal,
+                target: None,
+            });
+            let mut a = app(kind, vec![row, Op::Synced]);
+            assert!(screen(&mut a, 160, 6).contains('x'));
+        }
+    }
+
+    fn ctrl(a: &mut App, c: char) {
+        a.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn named(name: &str, cells: usize) -> Vec<Op> {
+        let cells = vec![Cell::Ratio(1, 3); cells].into();
+        let (ns, name) = ("".into(), name.into());
+        vec![Op::Put(Row { ns, name, created: 0, cells, health: Health::Normal, target: None }), Op::Synced]
+    }
+
+    #[tokio::test]
+    async fn read_only_blocks_every_change() {
+        let mut a = app(Kind::Pods, vec![pod("n", "a"), Op::Synced]);
+        a.read_only = true;
+        for key in ["e", "s", "r"] {
+            press(&mut a, key);
+            assert!(matches!(a.mode, Mode::Normal) && a.suspend.is_none(), "{key}");
+        }
+        ctrl(&mut a, 'd');
+        assert!(matches!(a.mode, Mode::Normal));
+        show(&mut a, Scope::new(Kind::Deployments, None), named("web", 4));
+        for key in ["e", "s", "r"] {
+            press(&mut a, key);
+            assert!(matches!(a.mode, Mode::Normal), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_needs_an_explicit_yes() {
+        let mut a = app(Kind::Pods, vec![pod("n", "a"), pod("n", "b"), Op::Synced]);
+        ctrl(&mut a, 'd');
+        // Neither Enter nor other keys may confirm, and the target can't move.
+        press(&mut a, "\njG");
+        assert!(matches!(&a.mode, Mode::Confirm { subject, .. } if subject.name == "a"));
+        press(&mut a, "n");
+        assert!(matches!(a.mode, Mode::Normal));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_namespace_needs_its_name() {
+        let mut a = app(Kind::Namespaces, named("shop", 1));
+        ctrl(&mut a, 'd');
+        press(&mut a, "y\n");
+        assert!(matches!(&a.mode, Mode::Confirm { typed: Some(t), .. } if t == "y"));
+        a.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        press(&mut a, "shop\n");
+        assert!(matches!(a.mode, Mode::Normal));
+    }
+
+    #[tokio::test]
+    async fn pod_to_containers_to_logs_and_back() {
+        let mut a = app(Kind::Pods, vec![pod("shop", "web"), Op::Synced]);
+        press(&mut a, "\n");
+        let s = scope(&a);
+        assert_eq!((s.kind, s.fields.as_deref()), (Kind::Containers, Some("metadata.name=web")));
+        let mut row = named("main", 6);
+        if let Op::Put(r) = &mut row[0] {
+            r.ns = "shop".into();
+        }
+        a.watches.get_mut(&s).unwrap().table.apply(row);
+        a.prepare();
+        // Describe and delete act on the pod, not on something called "main".
+        assert_eq!(a.subject().unwrap().to_string(), "Pod shop/web");
+        press(&mut a, "\n");
+        let Some(Page::Logs(l)) = a.pages.last() else { panic!("no logs") };
+        assert_eq!((l.title.as_str(), l.target.container.as_deref()), ("web/main", Some("main")));
+        press(&mut a, "\x1b\x1b");
+        assert_eq!(scope(&a).kind, Kind::Pods);
+    }
+}

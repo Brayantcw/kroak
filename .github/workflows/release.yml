@@ -1,0 +1,36 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: read }
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: tar -czf kroak-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release kroak
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.target }}", path: "*.tar.gz", if-no-files-found: error }
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      # A version with a suffix, such as v0.1.0-alpha.1, is published as a pre-release.
+      - run: |
+          pre=""; case "$TAG" in *-*) pre="--prerelease" ;; esac
+          notes="--generate-notes"; [ -f "docs/releases/$TAG.md" ] && notes="--notes-file docs/releases/$TAG.md"
+          gh release create "$TAG" dist/* --verify-tag --title "kroak $TAG" $pre $notes
+        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}" }
