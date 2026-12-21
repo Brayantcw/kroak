@@ -82,6 +82,7 @@ fn row(f: &Found) -> Op {
         created: 0,
         cells: Box::new([text(&f.relation), text(&link.kind), text(&link.ns)]),
         health: if f.link.is_some() { Health::Normal } else { Health::Bad },
+        labels: None,
         target: f.link.as_ref().and_then(|l| serde_json::to_string(l).ok()).map(Into::into),
     })
 }

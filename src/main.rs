@@ -1,6 +1,7 @@
 mod app;
 mod k8s;
 mod logview;
+mod maps;
 mod store;
 mod ui;
 mod yaml;
@@ -19,6 +20,7 @@ use k8s::{
     watch::{Scope, Update, Watcher},
 };
 use kube::config::Kubeconfig;
+use maps::Map;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -35,7 +37,7 @@ struct Args {
     /// Print the version
     #[arg(short = 'V', long)]
     version: bool,
-    /// Resource to open first
+    /// Resource to open first, or a map: map, svcmap
     #[arg(default_value = "pods")]
     resource: String,
     /// Kubeconfig context (default: the current one)
@@ -63,7 +65,10 @@ async fn main() -> Result<()> {
         ui::theme::print_version();
         return Ok(());
     }
-    let Some(kind) = Kind::parse(&args.resource) else { bail!("unknown resource '{}'", args.resource) };
+    let map = Map::parse(&args.resource);
+    let Some(kind) = Kind::parse(&args.resource).or(map.map(|_| Kind::Pods)) else {
+        bail!("unknown resource '{}'", args.resource)
+    };
     let kubeconfig = match &args.kubeconfig {
         Some(path) => Kubeconfig::read_from(path),
         None => Kubeconfig::read(),
@@ -94,7 +99,10 @@ async fn main() -> Result<()> {
             } else if args.namespace.is_some() {
                 app.ns = args.namespace;
             }
-            app.open(Scope::new(kind, app.ns.clone()), None);
+            match map {
+                Some(map) => app.open_map(map),
+                None => app.open(Scope::new(kind, app.ns.clone()), None),
+            }
         }
         None => app.open(Scope::new(Kind::Contexts, None), None),
     }
@@ -247,6 +255,7 @@ async fn probe(kubeconfig: Kubeconfig, context: String, scope: Scope) -> Result<
         match update {
             Update::Ops(ops) => table.apply(ops),
             Update::Error(e) => bail!(e),
+            Update::Usage(_) => {}
         }
         if first && table.len() > 0 {
             println!("first rows  {:>8.1?}  ({})", start.elapsed(), table.len());

@@ -4,7 +4,7 @@
 //! The structs here list only the fields we display. Serde skips the rest
 //! (env, volumes, managedFields, image lists) without allocating it.
 
-use super::watch::Watcher;
+use super::{usage, watch::Watcher};
 use crate::store::{Cell, Health, Interner, Row};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use kube::{
@@ -104,7 +104,7 @@ impl Kind {
             Kind::Custom(info) => info,
             Kind::Relations => i!("relations", &[], "", "", "", false, &["RELATION", "KIND", "NAMESPACE"]),
             Kind::Containers => {
-                const COLUMNS: &[&str] = &["ROLE", "READY", "STATE", "RESTARTS", "PORTS", "IMAGE"];
+                const COLUMNS: &[&str] = &["ROLE", "READY", "STATE", "RESTARTS", "CPU", "MEM", "PORTS", "IMAGE"];
                 i!("containers", &[], "", "v1", "Pod", true, COLUMNS)
             }
             Kind::Contexts => i!("contexts", &["ctx", "context"], "", "", "", false, &["CLUSTER", "NAMESPACE"]),
@@ -116,10 +116,26 @@ impl Kind {
                 "v1",
                 "Node",
                 false,
-                &["STATUS", "ROLES", "TAINTS", "VERSION", "INTERNAL-IP", "CPU", "MEM", "+KERNEL"]
+                &[
+                    "STATUS",
+                    "ROLES",
+                    "TAINTS",
+                    "VERSION",
+                    "INTERNAL-IP",
+                    "CPU",
+                    "%CPU",
+                    "MEM",
+                    "%MEM",
+                    "+CPU/A",
+                    "+MEM/A",
+                    "+KERNEL"
+                ]
             ),
             Kind::Pods => {
-                i!("pods", &["po", "pod"], "", "v1", "Pod", true, &["READY", "STATUS", "RESTARTS", "IP", "NODE"])
+                const COLUMNS: &[&str] = &[
+                    "READY", "STATUS", "RESTARTS", "CPU", "MEM", "IP", "NODE", "+CPU/R", "+MEM/R", "+MEM/L", "+OWNER",
+                ];
+                i!("pods", &["po", "pod"], "", "v1", "Pod", true, COLUMNS)
             }
             Kind::Deployments => {
                 i!("deployments", &["dp", "deploy", "deployment"], "apps", "v1", "Deployment", true, RBS)
@@ -213,6 +229,11 @@ impl Kind {
                 &["LAST SEEN", "TYPE", "REASON", "OBJECT", "COUNT", "MESSAGE"]
             ),
         }
+    }
+
+    /// Where a column is in a row's cells.
+    pub fn column(self, name: &str) -> Option<usize> {
+        self.info().columns.iter().position(|c| c.trim_start_matches('+') == name)
     }
 
     pub fn parse(name: &str) -> Option<Kind> {
@@ -344,9 +365,10 @@ part! {
     Requirement { key: String, operator: String, values: Vec<String> }
     Condition { r#type: String, status: String }
     PodSpec { node_name: String, containers: Vec<ContainerSpec>, init_containers: Vec<InitContainer> }
-    ContainerSpec { name: String, image: String, ports: Vec<ContainerPort> }
+    ContainerSpec { name: String, image: String, ports: Vec<ContainerPort>, resources: Resources }
+    Resources { requests: Capacity, limits: Capacity }
     ContainerPort { container_port: u32, protocol: String }
-    InitContainer { name: String, image: String, restart_policy: String }
+    InitContainer { name: String, image: String, restart_policy: String, resources: Resources }
     PodStatus {
         phase: String, reason: String, #[serde(rename = "podIP")] pod_ip: String, conditions: Vec<Condition>,
         container_statuses: Vec<ContainerStatus>, init_container_statuses: Vec<ContainerStatus>,
@@ -373,8 +395,12 @@ part! {
     BalancerStatus { load_balancer: Balancer }
     Balancer { ingress: Vec<Address> }
     Address { r#type: String, address: String, ip: String, hostname: String }
-    IngressSpec { ingress_class_name: String, rules: Vec<IngressRule> }
-    IngressRule { host: String }
+    IngressSpec { ingress_class_name: String, rules: Vec<IngressRule>, default_backend: Backend }
+    IngressRule { host: String, http: Paths }
+    Paths { paths: Vec<RoutePath> }
+    RoutePath { path: String, backend: Backend }
+    Backend { service: BackendService }
+    BackendService { name: String }
     NodeSpec { unschedulable: bool, taints: Vec<IgnoredAny> }
     NodeStatus { conditions: Vec<Condition>, addresses: Vec<Address>, node_info: NodeInfo, allocatable: Capacity }
     NodeInfo { kubelet_version: String, kernel_version: String }
@@ -429,6 +455,7 @@ fn row(m: &ObjectMeta, health: Health, target: Option<String>, cells: Vec<Cell>,
         cells: cells.into(),
         health: if m.deletion_timestamp.is_some() { Health::Warn } else { health },
         target: target.filter(|t| !t.is_empty()).map(Into::into),
+        labels: None,
     }
 }
 
@@ -482,7 +509,13 @@ fn node(o: &Node, s: &mut Interner) -> Row {
     if o.spec.unschedulable {
         status += ",SchedulingDisabled";
     }
-    let health = match (ready, o.spec.unschedulable) {
+    // Out of memory, disk or processes: still Ready, but already evicting pods.
+    let mut trouble = o.spec.unschedulable;
+    for c in o.status.conditions.iter().filter(|c| c.r#type.ends_with("Pressure") && c.status == "True") {
+        status = format!("{status},{}", c.r#type);
+        trouble = true;
+    }
+    let health = match (ready, trouble) {
         (false, _) => Health::Bad,
         (true, true) => Health::Warn,
         _ => Health::Good,
@@ -490,26 +523,23 @@ fn node(o: &Node, s: &mut Interner) -> Row {
     let labels = o.metadata.labels.iter().flatten();
     let roles = join(labels.filter_map(|(k, _)| k.strip_prefix("node-role.kubernetes.io/")));
     let ip = o.status.addresses.iter().find(|a| a.r#type == "InternalIP").map_or("", |a| &a.address);
-    let (info, cap) = (&o.status.node_info, &o.status.allocatable);
+    let info = &o.status.node_info;
+    let (cpu, mem) = (usage::cpu(&o.status.allocatable.cpu), usage::memory(&o.status.allocatable.memory));
     let cells = vec![
         t(s, &status),
         t(s, &roles),
         Cell::Num(o.spec.taints.len() as i64),
         t(s, &info.kubelet_version),
         t(s, ip),
-        t(s, &cap.cpu),
-        t(s, &human_memory(&cap.memory)),
+        Cell::CpuUsed(None),
+        Cell::CpuShare(None, cpu),
+        Cell::MemUsed(None),
+        Cell::MemShare(None, mem),
+        Cell::Cpu(cpu),
+        Cell::Mem(mem),
         t(s, &info.kernel_version),
     ];
     row(&o.metadata, health, None, cells, s)
-}
-
-fn human_memory(q: &str) -> String {
-    match q.strip_suffix("Ki").and_then(|k| k.parse::<f64>().ok()) {
-        Some(k) if k >= 1048576.0 => format!("{:.1}Gi", k / 1048576.0),
-        Some(k) => format!("{:.0}Mi", k / 1024.0),
-        None => q.into(),
-    }
 }
 
 fn pod(o: &Pod, s: &mut Interner) -> Row {
@@ -526,13 +556,43 @@ fn pod(o: &Pod, s: &mut Interner) -> Row {
         Cell::Ratio(ready, total),
         t(s, &status),
         Cell::Num(restarts),
+        Cell::CpuUsed(None),
+        Cell::MemUsed(None),
         Cell::Text(o.status.pod_ip.as_str().into()),
         t(s, &o.spec.node_name),
+        Cell::Cpu(o.reserved(|r| usage::cpu(&r.requests.cpu))),
+        Cell::Mem(o.reserved(|r| usage::memory(&r.requests.memory))),
+        Cell::Mem(o.reserved(|r| usage::memory(&r.limits.memory))),
+        t(s, &owner(&o.metadata)),
     ];
-    row(&o.metadata, health, None, cells, s)
+    let labels = o.metadata.labels.as_ref().map(|l| s.get(&labels_to_selector(l)));
+    Row { labels, ..row(&o.metadata, health, None, cells, s) }
+}
+
+/// The workload a pod belongs to, as `Deployment/web`. Skips the replica set in
+/// between, whose name is the deployment's plus the hash in the pod's label.
+fn owner(m: &ObjectMeta) -> String {
+    let Some(o) = m.owner_references.iter().flatten().find(|o| o.controller == Some(true)) else {
+        return String::new();
+    };
+    let hash = m.labels.as_ref().and_then(|l| l.get("pod-template-hash"));
+    let deployment = hash.and_then(|h| o.name.strip_suffix(h.as_str())?.strip_suffix('-'));
+    match deployment.filter(|_| o.kind == "ReplicaSet") {
+        Some(name) => format!("Deployment/{name}"),
+        None => format!("{}/{}", o.kind, o.name),
+    }
 }
 
 impl Pod {
+    /// What the scheduler counts: everything that runs together, or the biggest init step.
+    fn reserved(&self, amount: impl Fn(&Resources) -> u32) -> u32 {
+        let (sidecars, steps): (Vec<_>, Vec<_>) =
+            self.spec.init_containers.iter().partition(|c| c.restart_policy == "Always");
+        let main: u32 = self.spec.containers.iter().map(|c| amount(&c.resources)).sum();
+        let beside: u32 = sidecars.iter().map(|c| amount(&c.resources)).sum();
+        steps.iter().map(|c| amount(&c.resources)).max().unwrap_or(0).max(main + beside)
+    }
+
     /// Each container's name, restart count, and whether it has ever started.
     pub(super) fn container_runs(&self) -> Vec<(String, i64, bool)> {
         let all = self.status.init_container_statuses.iter().chain(&self.status.container_statuses);
@@ -568,7 +628,16 @@ fn containers(o: &Pod, s: &mut Interner) -> Vec<Row> {
             _ => ("Waiting".into(), 0, Health::Warn),
         };
         let ready = t(s, if status.ready { "true" } else { "false" });
-        let cells = vec![t(s, role), ready, t(s, &state), Cell::Num(status.restart_count), t(s, &ports), t(s, image)];
+        let cells = vec![
+            t(s, role),
+            ready,
+            t(s, &state),
+            Cell::Num(status.restart_count),
+            Cell::CpuUsed(None),
+            Cell::MemUsed(None),
+            t(s, &ports),
+            t(s, image),
+        ];
         rows.push(Row { name: name.as_str().into(), created: since, ..row(&o.metadata, health, None, cells, s) });
     }
     rows
@@ -737,7 +806,14 @@ fn ingress(o: &Ingress, s: &mut Interner) -> Row {
     let address = join(addresses.map(|a| if a.ip.is_empty() { a.hostname.as_str() } else { a.ip.as_str() }));
     let hosts = join(o.spec.rules.iter().map(|r| if r.host.is_empty() { "*" } else { r.host.as_str() }));
     let cells = vec![t(s, &o.spec.ingress_class_name), t(s, &hosts), t(s, &address)];
-    row(&o.metadata, Health::Normal, None, cells, s)
+    let mut routes = vec![format!("{}\t*", o.spec.default_backend.service.name)];
+    for r in &o.spec.rules {
+        let host = if r.host.is_empty() { "*" } else { r.host.as_str() };
+        routes.extend(r.http.paths.iter().map(|p| format!("{}\t{host}{}", p.backend.service.name, p.path)));
+    }
+    // A backend can also be something other than a service.
+    routes.retain(|r| !r.starts_with('\t'));
+    row(&o.metadata, Health::Normal, Some(routes.join("\n")), cells, s)
 }
 
 fn access(modes: &[String]) -> String {
@@ -860,6 +936,32 @@ mod tests {
         assert_eq!(r.target.as_deref(), Some("app=web,tier=fe"));
         assert_eq!(r.cells[1], Cell::Text("10.0.0.1".into()));
         assert_eq!(r.cells[3], Cell::Text("80:30080/TCP".into()));
+    }
+
+    #[test]
+    fn pods_know_their_workload_and_requests() {
+        let o: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "web-5d4f-x", "labels": {"app": "web", "pod-template-hash": "5d4f"},
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-5d4f", "uid": "u",
+                    "controller": true}]},
+            "spec": {"containers": [{"resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}}, {}],
+                "initContainers": [{"resources": {"requests": {"cpu": "1"}}},
+                    {"restartPolicy": "Always", "resources": {"requests": {"memory": "36Mi"}}}]}}))
+        .unwrap();
+        let r = pod(&o, &mut Interner::default());
+        let cell = |name| &r.cells[Kind::Pods.column(name).unwrap()];
+        assert_eq!(*cell("OWNER"), Cell::Text("Deployment/web".into()));
+        assert_eq!((cell("CPU/R"), cell("MEM/R")), (&Cell::Cpu(1000), &Cell::Mem(100)));
+        assert_eq!(r.labels.as_deref(), Some("app=web,pod-template-hash=5d4f"));
+    }
+
+    #[test]
+    fn ingress_routes() {
+        let o: Ingress = serde_json::from_value(json!({"metadata": {"name": "x"}, "spec": {
+            "defaultBackend": {"resource": {"kind": "Bucket", "name": "b"}},
+            "rules": [{"host": "a.io", "http": {"paths": [{"path": "/x", "backend": {"service": {"name": "web"}}}]}}]}}))
+        .unwrap();
+        assert_eq!(ingress(&o, &mut Interner::default()).target.as_deref(), Some("web\ta.io/x"));
     }
 
     #[test]

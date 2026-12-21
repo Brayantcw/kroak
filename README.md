@@ -18,27 +18,38 @@
 
 ## Quick on big clusters
 
-Measured with 500 nodes and 10,000 pods, while about 1,100 pods changed every second:
+Measured with 500 nodes and 10,000 pods, while 1,100 to 1,450 pods changed every second:
 
 | | kroak | k9s 0.50.15 |
 |---|---:|---:|
-| Memory | **under 30 MB** | about 900 MB |
+| Memory | **under 40 MB** | about 900 MB |
 | CPU, quiet cluster | **under 1%** | about 25% |
-| CPU, pods changing | **about 18%** | about 50% |
+| CPU, pods changing | **about 15%** | about 50% |
 
-kroak shows its first rows in 20 to 45 ms and all 10,000 pods in about half a second. While pods are changing, a key press takes about 5 ms to show, 10 ms at worst.
+kroak shows its first rows in 20 to 45 ms and all 10,000 pods in about half a second. While pods are changing, a key press takes about 3 ms to show, 11 ms at worst. The maps use up to 50 MB.
 
 <details>
 <summary>How this was measured, and what it doesn't show</summary>
 
 - Apple M4 Pro, a local [kind](https://kind.sigs.k8s.io) cluster with nodes and pods simulated by [KWOK](https://kwok.sigs.k8s.io), and a 180×50 terminal showing pods in all namespaces. CPU is a share of one core.
 - These are a few short runs of each tool, with the default k9s settings. k9s is mature and does more in the background, so this is not a like-for-like comparison of features.
+- kroak was measured with CPU and memory data for every pod and node, k9s before that data was added to the cluster.
 - There is no network delay on a local cluster. On a remote one, loading times depend mostly on your connection.
 - To repeat it, use [`bench/load.py`](bench/load.py) and [`bench/measure.py`](bench/measure.py) on a throwaway cluster.
 
 </details>
 
 ## What it does
+
+### See the whole cluster
+
+`:map` shows every node at once, coloured by how full it is. Switch between CPU, memory and failing pods, or between what is used and what is requested. Press `Enter` on a node to see its pods.
+
+<p align="center"><img src="assets/map.png" alt="A map of 501 nodes, with the busiest ones in yellow and red" width="820"></p>
+
+`:svcmap` follows traffic from ingress to service to workload to pods, and points out what is broken on the way: services without ready pods, selectors that match nothing, ingresses that lead nowhere.
+
+<p align="center"><img src="assets/svcmap.png" alt="Ingresses, services, workloads and pods, with two services that have no ready pods" width="820"></p>
 
 ### Follow the connections
 
@@ -64,7 +75,9 @@ Every status has a symbol as well as a colour, so it reads without colour too. W
 
 <p align="center"><img src="assets/unreachable.png" alt="A crashed frog explaining that the cluster can't be reached" width="820"></p>
 
-**Also included:** describe with recent events, custom resources, scale, restart, delete, shell into a pod, contexts and namespaces, server-side label filters.
+**Also included:** describe with recent events, custom resources, scale, restart, delete, shell into a pod, contexts and namespaces, server-side label filters, CPU and memory for nodes, pods and containers.
+
+CPU and memory in use need [metrics-server](https://github.com/kubernetes-sigs/metrics-server). Without it, `:map` shows what pods request.
 
 ## Install
 
@@ -74,7 +87,7 @@ Download a build for macOS or Linux (Apple silicon, Intel and ARM) from the [rel
 # Pick one: aarch64-apple-darwin, x86_64-apple-darwin,
 #           x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 TARGET=aarch64-apple-darwin
-curl -L https://github.com/Brayantcw/kroak/releases/download/v0.1.0-alpha.1/kroak-$TARGET.tar.gz | tar -xz
+curl -L https://github.com/Brayantcw/kroak/releases/download/v0.1.0-alpha.2/kroak-$TARGET.tar.gz | tar -xz
 ./kroak --version
 ```
 
@@ -98,6 +111,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 | Key | Action |
 |---|---|
 | `:pods` `:svc shop` `:ctx` | Open a resource, optionally in a namespace |
+| `:map` `:svcmap` | Cluster map, service map |
 | `/text !not` | Filter: all words must match, `!` excludes |
 | `/-l app=web` | Filter by label on the server |
 | `Enter` / `Esc` | Go deeper / go back |
@@ -106,6 +120,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 | `d` / `y` / `e` | Describe / YAML / edit |
 | `s` | Scale a workload, or open a shell in a pod (needs `kubectl`) |
 | `r` / `Ctrl-d` | Restart / delete, after you confirm |
+| `Shift-C` / `Shift-M` | Sort by CPU / memory |
 | `0` | All namespaces |
 | `?` | All keys |
 
@@ -128,7 +143,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 
 - [x] Live tables, YAML, contexts, namespaces
 - [x] Logs, describe, edit, scale, restart, delete, relations, custom resources, shell
-- [ ] Cluster map, service map, CPU and memory
+- [x] Cluster map, service map, CPU and memory
 - [ ] Port-forward, themes, key configuration
 - [ ] Traces
 

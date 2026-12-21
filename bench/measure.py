@@ -37,10 +37,10 @@ def phase(name, seconds):
 
 def keys(name):
     times = []
-    for _ in range(60):
+    for n in range(60):
         drain(0.037)
         start = time.perf_counter()
-        os.write(fd, b"j")
+        os.write(fd, b"jk"[n % 2 : n % 2 + 1])
         seen = b""
         # The cursor row is drawn in reverse video, so wait for that and not for any output.
         while not any(s in seen for s in (b"\x1b[7m", b";7m", b"[1;7")) and time.perf_counter() - start < 1:
@@ -48,7 +48,7 @@ def keys(name):
                 seen += os.read(fd, 1 << 16)
         times.append((time.perf_counter() - start) * 1000)
         if times[-1] >= 500:
-            return print(f"{name:<8} key response: not measurable, the cursor row is drawn differently")
+            return print(f"{name:<8} key response: not measurable, no reversed cursor seen")
     times.sort()
     print(f"{name:<8} key response: median {statistics.median(times):.1f} ms, worst {times[-1]:.1f} ms")
 

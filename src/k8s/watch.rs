@@ -2,7 +2,7 @@
 //! changes, sending batches of compact rows to the UI.
 
 use super::{client::explain, kinds::Kind};
-use crate::store::{Interner, Op, Row};
+use crate::store::{Interner, Key, Op, Row, Used};
 use futures::StreamExt;
 use kube::{
     Api, Client, Resource,
@@ -10,7 +10,7 @@ use kube::{
     runtime::{WatchStreamExt, watcher},
 };
 use serde::de::DeserializeOwned;
-use std::fmt::Debug;
+use std::{collections::HashMap, fmt::Debug};
 use tokio::sync::mpsc::Sender;
 
 /// What to list. Selectors are evaluated by the API server, so drilling into
@@ -37,6 +37,8 @@ impl Scope {
 pub enum Update {
     Ops(Vec<Op>),
     Error(String),
+    /// CPU and memory for the rows, or why there is none.
+    Usage(Result<HashMap<Key, Used>, String>),
 }
 
 pub struct Watcher {

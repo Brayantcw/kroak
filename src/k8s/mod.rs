@@ -5,6 +5,7 @@ pub mod discover;
 pub mod kinds;
 pub mod logs;
 pub mod relations;
+pub mod usage;
 pub mod watch;
 
 use kube::{Api, Client, api::DynamicObject};

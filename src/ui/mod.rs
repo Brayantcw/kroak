@@ -1,11 +1,13 @@
 //! Drawing. Only visible rows are formatted, whatever the size of the list.
 
+mod maps;
 pub mod theme;
 
 use crate::app::{App, Check, DocView, Link, Mode, Page, Review, TableView};
-use crate::k8s::{actions::Action, kinds::Kind};
+use crate::k8s::{actions::Action, kinds::Kind, watch::Scope};
 use crate::logview::LogView;
-use crate::store::{Health, SortBy, contains, write_age};
+use crate::maps::{ClusterMap, Measure};
+use crate::store::{Health, SortBy, contains, pressure, write_age};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -54,12 +56,7 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
                     let title = format!("Can't list {}", v.scope.kind.info().title);
                     problem(f, inner, &title, e, "try a namespace, like :pods my-namespace, or ctrl-r to retry");
                 } else if v.rows.is_empty() {
-                    let text = match watch.is_some_and(|w| w.table.synced) {
-                        false => "Loading…",
-                        true if v.filter.is_empty() => "Nothing here",
-                        true => "No match. Esc clears the filter",
-                    };
-                    f.render_widget(text.dim(), inner);
+                    f.render_widget(empty(watch.is_some_and(|w| w.table.synced), &v.filter), inner);
                 } else {
                     table(f.buffer_mut(), inner, v, now);
                 }
@@ -67,6 +64,30 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
             Some(Page::Doc(d)) => doc(f, inner, d),
             Some(Page::Logs(l)) => logs(f, inner, l),
             Some(Page::Review(r)) => review(f, inner, r),
+            Some(Page::Cluster(m)) => {
+                let nodes = watches.get(&ClusterMap::scopes()[0]);
+                match nodes.and_then(|w| w.error.as_deref()) {
+                    Some(e) if m.nodes == 0 => {
+                        problem(f, inner, "Can't list nodes", e, "try :svcmap for one namespace")
+                    }
+                    _ if m.tiles.is_empty() => {
+                        f.render_widget(empty(nodes.is_some_and(|w| w.table.synced), &m.filter), inner)
+                    }
+                    _ => app.height = maps::cluster(f, inner, m),
+                }
+            }
+            Some(Page::Services(m)) => {
+                let services = watches.get(&m.scopes()[0]);
+                match services.and_then(|w| w.error.as_deref()) {
+                    Some(e) if m.services == 0 => {
+                        problem(f, inner, "Can't list services", e, "try a namespace, like :svcmap my-namespace")
+                    }
+                    _ if m.lines.is_empty() => {
+                        f.render_widget(empty(services.is_some_and(|w| w.table.synced), &m.filter), inner)
+                    }
+                    _ => app.height = maps::services(f, inner, m),
+                }
+            }
             None => {}
         }
     }
@@ -78,6 +99,15 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
     }
     if !*theme::COLOR {
         theme::strip(f.buffer_mut());
+    }
+}
+
+/// Why there is nothing to see.
+fn empty(synced: bool, filter: &str) -> Span<'static> {
+    match synced {
+        false => "Loading…".dim(),
+        true if filter.is_empty() => "Nothing here".dim(),
+        true => "No match. Esc clears the filter".dim(),
     }
 }
 
@@ -153,6 +183,9 @@ fn title(app: &App) -> Line<'static> {
                 if let Some(e) = w.error.as_ref().filter(|_| total > 0) {
                     s.push(format!(" ✕ stale: {e}").fg(CORAL));
                 }
+                if let Some(e) = &w.no_usage {
+                    s.push(format!(" ({e})").dim());
+                }
             }
             if !v.filter.is_empty() {
                 s.push(format!(" /{}", v.filter).fg(WATER));
@@ -192,10 +225,50 @@ fn title(app: &App) -> Line<'static> {
             s.push("review changes".fg(WATER).bold());
             s.push(format!(" {}", r.edit.subject).into());
         }
+        Some(Page::Cluster(m)) => {
+            s.push("cluster map".fg(WATER).bold());
+            s.push(match (m.measure, m.requested()) {
+                (Measure::Cpu, false) => " % of CPU used".into(),
+                (Measure::Cpu, true) => " % of CPU requested".into(),
+                (Measure::Memory, false) => " % of memory used".into(),
+                (Measure::Memory, true) => " % of memory requested".into(),
+                (Measure::Pods, _) => " pods that aren't healthy".into(),
+            });
+            if m.worst_first {
+                s.push(", worst first".into());
+            }
+            page_state(app, &ClusterMap::scopes(), &m.filter, m.tiles.len(), &mut s);
+        }
+        Some(Page::Services(m)) => {
+            s.push("service map".fg(WATER).bold());
+            s.push(format!("({}) [{}]", m.ns.as_deref().unwrap_or("all"), m.services).into());
+            if m.broken > 0 {
+                s.push(format!(" ✕ {} without ready pods", m.broken).fg(CORAL));
+            }
+            page_state(app, &m.scopes(), &m.filter, m.lines.len(), &mut s);
+        }
         None => {}
     }
     s.push(" ".into());
     Line::from(s)
+}
+
+/// What a map is missing, and its filter.
+fn page_state(app: &App, scopes: &[Scope], filter: &str, shown: usize, s: &mut Vec<Span<'static>>) {
+    let watches = || scopes.iter().filter_map(|x| app.watches.get(x).map(|w| (x.kind.info().title, w)));
+    if shown > 0 && watches().any(|(_, w)| !w.table.synced && w.error.is_none()) {
+        s.push(" loading…".fg(FIREFLY));
+    }
+    // With nothing to show, the page itself says why.
+    for (title, e) in watches().filter_map(|(t, w)| Some((t, w.error.as_ref()?))).filter(|_| shown > 0) {
+        s.push(format!(" ✕ {title}: {e}").fg(CORAL));
+    }
+    if let Some(e) = watches().find_map(|(_, w)| w.no_usage.as_ref()) {
+        s.push(format!(" ({e})").dim());
+    }
+    if !filter.is_empty() {
+        s.push(format!(" /{filter}").fg(WATER));
+    }
 }
 
 fn prompt(app: &App) -> Line<'_> {
@@ -227,6 +300,10 @@ fn prompt(app: &App) -> Line<'_> {
             Check::Running => "checking with the server…  esc discard",
             Check::Saving => "saving…",
         },
+        Some(Page::Cluster(_)) => {
+            "enter pods  c CPU  m memory  p pods  r used/requested  w worst first  d describe  ? help"
+        }
+        Some(Page::Services(_)) => "arrows move  enter open  l logs  d describe  J relations  / filter  ? help",
         Some(Page::Table(v)) => match v.scope.kind {
             Kind::Pods => "enter containers  l logs  d describe  y yaml  e edit  s shell  J relations  ? help",
             Kind::Containers => "enter logs  p previous logs  s shell  d describe  esc back  ? help",
@@ -376,6 +453,10 @@ fn table(buf: &mut Buffer, area: Rect, v: &mut TableView, now: i64) {
             _ if Some(c) == status && health != Health::Normal => Style::new().fg(theme::status(health).1).bold(),
             SortBy::Name => Style::new().fg(WATER),
             SortBy::Age => Style::new().dim(),
+            SortBy::Cell(n) => match v.rows[i].cells[n].share().map(pressure) {
+                Some(h @ (Health::Warn | Health::Bad)) => Style::new().fg(theme::status(h).1),
+                _ => Style::new(),
+            },
             _ => Style::new(),
         });
         if i == v.cursor {
@@ -583,6 +664,8 @@ fn help(f: &mut Frame) {
         (":pods, :svc, :no …", "open a resource (tab completes)"),
         (":pods kube-system", "open it in a namespace, or 'all'"),
         (":ctx, :ns", "contexts, namespaces"),
+        (":map", "every node, by CPU, memory or failing pods"),
+        (":svcmap", "ingress, service, workload, pods"),
         ("/text !not", "filter; all words must match"),
         ("/-l app=web", "filter by label on the server"),
         ("enter", "go deeper: service, pods, containers, logs"),
@@ -598,6 +681,7 @@ fn help(f: &mut Frame) {
         ("j k g G ctrl-f ctrl-b", "move"),
         ("shift-n/a/p/s/r/t/o", "sort by name, age, namespace, status,"),
         ("", "ready, restarts, node (again to reverse)"),
+        ("shift-c, shift-m", "sort by CPU, memory"),
         ("< >", "sort by previous/next column"),
         ("ctrl-w", "more columns"),
         ("ctrl-r", "reload"),

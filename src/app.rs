@@ -9,10 +9,11 @@ use crate::{
         discover::discover,
         kinds::Kind,
         logs::{self, LogEvent, Target},
-        relations,
+        relations, usage,
         watch::{Scope, Update, Watcher},
     },
     logview::LogView,
+    maps::{ClusterMap, Map, Measure, ServiceMap},
     store::{Cell, Filter, Health, Key, Op, Row, Sort, SortBy, Table, contains},
     yaml,
 };
@@ -58,15 +59,15 @@ pub struct Watch {
     pub id: u64,
     pub table: Table,
     pub error: Option<String>,
-    task: Option<JoinHandle<()>>,
+    /// Why there is no CPU and memory data.
+    pub no_usage: Option<String>,
+    tasks: Vec<JoinHandle<()>>,
     last_used: Instant,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        if let Some(t) = &self.task {
-            t.abort();
-        }
+        self.tasks.iter().for_each(JoinHandle::abort);
     }
 }
 
@@ -164,6 +165,15 @@ impl TableView {
             self.sort_by(SortBy::Cell(i));
         }
     }
+
+    /// Like `sort_by_column`, but the biggest user comes first.
+    fn sort_by_usage(&mut self, name: &str) {
+        let before = self.sort;
+        self.sort_by_column(&[name]);
+        if self.sort.by != before.by {
+            self.sort.desc = true;
+        }
+    }
 }
 
 /// YAML or a description of one object.
@@ -225,6 +235,20 @@ pub enum Page {
     Doc(DocView),
     Logs(LogView),
     Review(Review),
+    Cluster(ClusterMap),
+    Services(ServiceMap),
+}
+
+impl Page {
+    /// The lists this page shows.
+    fn scopes(&self) -> Vec<Scope> {
+        match self {
+            Page::Table(v) => vec![v.scope.clone()],
+            Page::Cluster(_) => ClusterMap::scopes().into(),
+            Page::Services(m) => m.scopes().into(),
+            Page::Doc(_) | Page::Logs(_) | Page::Review(_) => vec![],
+        }
+    }
 }
 
 pub enum Mode {
@@ -375,61 +399,90 @@ impl App {
     }
 
     pub fn open(&mut self, scope: Scope, from: Option<String>) {
-        // A log view keeps its streams open, so don't leave one behind.
-        if matches!(self.pages.last(), Some(Page::Logs(_))) {
-            self.pages.pop();
+        self.close_logs();
+        if !matches!(self.pages.last(), Some(Page::Table(v)) if v.scope == scope) {
+            self.push(Page::Table(TableView::new(scope, from)));
         }
-        if let Some(Page::Table(v)) = self.pages.last_mut() {
-            if v.scope == scope {
-                return self.ensure_watch();
-            }
-            // Hidden pages rebuild when shown again; don't pin their rows.
-            v.rows = vec![];
-            v.invalidate();
-        }
-        self.push(Page::Table(TableView::new(scope, from)));
         self.ensure_watch();
     }
 
+    pub fn open_map(&mut self, map: Map) {
+        self.close_logs();
+        match (map, self.pages.last()) {
+            (Map::Cluster, Some(Page::Cluster(_))) => {}
+            (Map::Services, Some(Page::Services(m))) if m.ns == self.ns => {}
+            (Map::Cluster, _) => self.push(Page::Cluster(ClusterMap::new())),
+            (Map::Services, _) => self.push(Page::Services(ServiceMap::new(self.ns.clone()))),
+        }
+        self.ensure_watch();
+    }
+
+    /// A log view keeps its streams open, so don't leave one behind.
+    fn close_logs(&mut self) {
+        if matches!(self.pages.last(), Some(Page::Logs(_))) {
+            self.pages.pop();
+        }
+    }
+
     fn push(&mut self, page: Page) {
+        // Hidden pages rebuild when shown again; don't pin their rows.
+        match self.pages.last_mut() {
+            Some(Page::Table(v)) => {
+                v.rows = vec![];
+                v.invalidate();
+            }
+            Some(Page::Cluster(m)) => {
+                m.tiles = vec![];
+                m.invalidate();
+            }
+            Some(Page::Services(m)) => {
+                m.lines = vec![];
+                m.invalidate();
+            }
+            _ => {}
+        }
         if self.pages.len() >= MAX_HISTORY {
             self.pages.remove(0);
         }
         self.pages.push(page);
     }
 
-    /// Makes sure the visible table has a running watch.
+    /// Makes sure the visible page has its watches running.
     fn ensure_watch(&mut self) {
-        let Some(Page::Table(v)) = self.pages.last() else { return };
-        let scope = v.scope.clone();
+        for scope in self.pages.last().map(Page::scopes).unwrap_or_default() {
+            self.ensure_scope(scope);
+        }
+    }
+
+    fn ensure_scope(&mut self, scope: Scope) {
         if let Some(w) = self.watches.get_mut(&scope) {
             w.last_used = Instant::now();
             return;
         }
         let id = self.id();
         let mut table = Table::default();
-        let task = if scope.kind == Kind::Contexts {
+        let tasks = if scope.kind == Kind::Contexts {
             table.apply(self.context_rows());
-            None
+            vec![]
         } else {
             let Link::Up(client, _) = &self.link else { return };
-            let w = Watcher { client: client.clone(), scope: scope.clone(), id, tx: self.out.watch.clone() };
-            Some(tokio::spawn(scope.kind.watch(w)))
+            start(client, &scope, id, &self.out.watch)
         };
-        self.watches.insert(scope, Watch { id, table, error: None, task, last_used: Instant::now() });
+        let watch = Watch { id, table, error: None, no_usage: None, tasks, last_used: Instant::now() };
+        self.watches.insert(scope, watch);
     }
 
     /// Starts every watch again over fresh connections. Rows stay until the new listing replaces them.
     fn restart_watches(&mut self) {
         let Link::Up(client, _) = &self.link else { return };
         for (scope, w) in &mut self.watches {
-            let Some(old) = w.task.take() else { continue };
-            old.abort();
+            if w.tasks.is_empty() {
+                continue;
+            }
+            w.tasks.iter().for_each(JoinHandle::abort);
             self.next_id += 1;
             w.id = self.next_id;
-            let watcher =
-                Watcher { client: client.clone(), scope: scope.clone(), id: w.id, tx: self.out.watch.clone() };
-            w.task = Some(tokio::spawn(scope.kind.watch(watcher)));
+            w.tasks = start(client, scope, w.id, &self.out.watch);
         }
     }
 
@@ -447,6 +500,7 @@ impl App {
                 ]),
                 health: if c.name == self.context { Health::Good } else { Health::Normal },
                 target: None,
+                labels: None,
             })
         });
         rows.chain([Op::Synced]).collect()
@@ -521,6 +575,15 @@ impl App {
                 w.error = None;
             }
             Update::Error(e) => w.error = Some(e),
+            Update::Usage(Ok(used)) => {
+                w.table.set_used(used);
+                w.no_usage = None;
+            }
+            // Old numbers would look current, so they go.
+            Update::Usage(Err(e)) => {
+                w.table.set_used(HashMap::new());
+                w.no_usage = Some(e);
+            }
         }
     }
 
@@ -533,10 +596,10 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
-        if let Some(Page::Table(v)) = self.pages.last()
-            && let Some(w) = self.watches.get_mut(&v.scope)
-        {
-            w.last_used = Instant::now();
+        for scope in self.pages.last().map(Page::scopes).unwrap_or_default() {
+            if let Some(w) = self.watches.get_mut(&scope) {
+                w.last_used = Instant::now();
+            }
         }
         self.watches.retain(|_, w| w.last_used.elapsed() < KEEP_WATCH);
         if self.flash.as_ref().is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(8)) {
@@ -544,12 +607,24 @@ impl App {
         }
     }
 
-    /// Brings the visible table up to date. Called once per frame, however many changes arrived.
+    /// Brings the visible page up to date. Called once per frame, however many changes arrived.
     pub fn prepare(&mut self) {
-        if let Some(Page::Table(v)) = self.pages.last_mut()
-            && let Some(w) = self.watches.get(&v.scope)
-        {
-            v.rebuild(w);
+        let watches = &self.watches;
+        match self.pages.last_mut() {
+            Some(Page::Table(v)) => {
+                if let Some(w) = watches.get(&v.scope) {
+                    v.rebuild(w);
+                }
+            }
+            Some(Page::Cluster(m)) => {
+                let [nodes, pods] = ClusterMap::scopes().map(|s| watches.get(&s));
+                m.rebuild(nodes, pods);
+            }
+            Some(Page::Services(m)) => {
+                let [services, ingresses, pods] = m.scopes().map(|s| watches.get(&s));
+                m.rebuild(services, ingresses, pods);
+            }
+            _ => {}
         }
     }
 
@@ -664,6 +739,14 @@ impl App {
                 d.find(true, true);
             }
             Some(Page::Logs(l)) => l.set_filter(text),
+            Some(Page::Cluster(m)) => {
+                m.filter = text.into();
+                m.invalidate();
+            }
+            Some(Page::Services(m)) => {
+                m.filter = text.into();
+                m.invalidate();
+            }
             Some(Page::Review(_)) | None => {}
         }
     }
@@ -701,7 +784,7 @@ impl App {
             return None;
         }
         let all = Kind::ALL.into_iter().chain(self.custom.iter().flatten().copied());
-        all.map(|k| k.info().title).find(|t| t.starts_with(&text.to_lowercase()))
+        all.map(|k| k.info().title).chain(Map::NAMES).find(|t| t.starts_with(&text.to_lowercase()))
     }
 
     fn run_command(&mut self, text: &str) {
@@ -711,6 +794,12 @@ impl App {
         if matches!(cmd, "q" | "q!" | "quit" | "exit") {
             self.quit = true;
             return;
+        }
+        if let Some(map) = Map::parse(cmd) {
+            if let Some(ns) = arg {
+                self.ns = namespace_arg(ns);
+            }
+            return self.open_map(map);
         }
         match (self.find_kind(cmd), arg) {
             (Some(Kind::Contexts), Some(name)) => {
@@ -735,6 +824,7 @@ impl App {
     fn use_namespace(&mut self, ns: &str) {
         self.ns = namespace_arg(ns);
         let kind = match self.pages.last() {
+            Some(Page::Services(_)) => return self.open_map(Map::Services),
             Some(Page::Table(v)) if v.scope.kind.info().namespaced && v.scope.kind != Kind::Containers => v.scope.kind,
             _ => Kind::Pods,
         };
@@ -748,6 +838,11 @@ impl App {
                 return v.invalidate();
             }
             Some(Page::Logs(l)) if !l.filter.is_empty() => return l.set_filter(""),
+            Some(Page::Cluster(ClusterMap { filter, .. }) | Page::Services(ServiceMap { filter, .. }))
+                if !filter.is_empty() =>
+            {
+                return self.set_search("");
+            }
             Some(Page::Review(Review { check: Check::Saving, .. })) => return,
             Some(Page::Review(_)) => self.flash("edit discarded"),
             _ => {}
@@ -768,8 +863,12 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => return self.back(),
             _ => {}
         }
-        let page = self.height.max(1);
+        // How far one line and one screen are.
+        let step = if let Some(Page::Cluster(m)) = self.pages.last() { m.columns } else { 1 };
+        let page = self.height.max(1) * step;
         let (at, len) = match self.pages.last() {
+            Some(Page::Cluster(m)) => (m.cursor, m.tiles.len()),
+            Some(Page::Services(m)) => (m.cursor, m.lines.len()),
             Some(Page::Table(v)) => (v.cursor, v.rows.len()),
             Some(Page::Doc(d)) => (d.offset, d.lines.len()),
             Some(Page::Logs(l)) => (l.top, l.buffer.len()),
@@ -777,8 +876,9 @@ impl App {
             None => return,
         };
         let target = match code {
-            KeyCode::Down | KeyCode::Char('j') => Some(at + 1),
-            KeyCode::Up | KeyCode::Char('k') => Some(at.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some(at + step),
+            // In a grid, the top line stays in its column.
+            KeyCode::Up | KeyCode::Char('k') => Some(if at < step { at } else { at - step }),
             KeyCode::PageDown => Some(at + page),
             KeyCode::Char('f') if ctrl => Some(at + page),
             KeyCode::PageUp => Some(at.saturating_sub(page)),
@@ -792,12 +892,60 @@ impl App {
             (Some(Page::Doc(d)), Some(t)) => d.offset = t.min(len.saturating_sub(page)),
             (Some(Page::Logs(l)), Some(t)) => l.scroll_to(t, page),
             (Some(Page::Review(r)), Some(t)) => r.offset = t.min(len.saturating_sub(page)),
+            (Some(Page::Cluster(m)), Some(t)) => m.move_to(t),
+            (Some(Page::Services(m)), Some(t)) => m.move_to(t),
+            (Some(Page::Cluster(_) | Page::Services(_)), None) => self.on_map_key(code, ctrl),
             (Some(Page::Table(_)), None) => self.on_table_key(code, ctrl),
             (Some(Page::Doc(_)), None) => self.on_doc_key(code, ctrl),
             (Some(Page::Logs(_)), None) => self.on_log_key(code),
             (Some(Page::Review(_)), None) => self.on_review_key(code),
             (None, _) => {}
         }
+    }
+
+    fn on_map_key(&mut self, code: KeyCode, ctrl: bool) {
+        match (code, self.pages.last_mut()) {
+            (KeyCode::Char('r'), _) if ctrl => self.reload(),
+            _ if ctrl => {}
+            (KeyCode::Enter, _) => self.drill(),
+            (KeyCode::Char('y'), _) => self.open_doc(false),
+            (KeyCode::Char('d'), _) => self.open_doc(true),
+            (KeyCode::Char('e'), _) => self.start_edit(),
+            (KeyCode::Char('J'), _) => self.open_relations(),
+            (KeyCode::Char('0'), Some(Page::Services(_))) => self.use_namespace("all"),
+            (KeyCode::Char('l'), Some(Page::Services(_))) => self.open_logs(false),
+            (KeyCode::Left, Some(Page::Services(m))) => m.sideways(false),
+            (KeyCode::Right | KeyCode::Tab, Some(Page::Services(m))) => m.sideways(true),
+            (KeyCode::Left, Some(Page::Cluster(m))) => m.move_to(m.cursor.saturating_sub(1)),
+            (KeyCode::Right, Some(Page::Cluster(m))) => m.move_to(m.cursor + 1),
+            (KeyCode::Char('r'), Some(Page::Cluster(m))) => {
+                if !m.toggle_requested() {
+                    self.flash("only requests are known: the cluster reports no usage");
+                }
+            }
+            (KeyCode::Char(c @ ('c' | 'm' | 'p' | 'w')), Some(Page::Cluster(m))) => {
+                match c {
+                    'c' => m.measure = Measure::Cpu,
+                    'm' => m.measure = Measure::Memory,
+                    'p' => m.measure = Measure::Pods,
+                    _ => m.worst_first = !m.worst_first,
+                }
+                m.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    /// Lists everything on the page again, or connects again.
+    fn reload(&mut self) {
+        if matches!(self.link, Link::Down(_)) && !self.context.is_empty() {
+            return self.connect();
+        }
+        for scope in self.pages.last().map(Page::scopes).unwrap_or_default() {
+            self.watches.remove(&scope);
+        }
+        self.ensure_watch();
+        self.flash("reloading");
     }
 
     fn on_table_key(&mut self, code: KeyCode, ctrl: bool) {
@@ -807,15 +955,7 @@ impl App {
                 v.wide = !v.wide;
                 v.widths.clear();
             }
-            KeyCode::Char('r') if ctrl => {
-                let scope = v.scope.clone();
-                if matches!(self.link, Link::Down(_)) && !self.context.is_empty() {
-                    return self.connect();
-                }
-                self.watches.remove(&scope);
-                self.ensure_watch();
-                self.flash("reloading");
-            }
+            KeyCode::Char('r') if ctrl => self.reload(),
             KeyCode::Char('d') if ctrl => self.ask_delete(),
             _ if ctrl => {}
             KeyCode::Enter => self.drill(),
@@ -834,6 +974,8 @@ impl App {
             KeyCode::Char('S') => v.sort_by_column(&["STATUS", "STATE", "TYPE"]),
             KeyCode::Char('R') => v.sort_by_column(&["READY"]),
             KeyCode::Char('T') => v.sort_by_column(&["RESTARTS"]),
+            KeyCode::Char('C') => v.sort_by_usage("CPU"),
+            KeyCode::Char('M') => v.sort_by_usage("MEM"),
             KeyCode::Char('O') => v.sort_by_column(&["NODE"]),
             KeyCode::Char('I') => v.sort_by_column(&["IP", "INTERNAL-IP"]),
             KeyCode::Char(c @ ('<' | '>')) => {
@@ -909,6 +1051,8 @@ impl App {
     fn current_row(&self) -> Option<(Kind, Arc<Row>)> {
         match self.pages.last()? {
             Page::Table(v) => Some((v.scope.kind, v.rows.get(v.cursor)?.clone())),
+            Page::Cluster(m) => Some((Kind::Nodes, m.tiles.get(m.cursor)?.row.clone())),
+            Page::Services(m) => m.row(),
             _ => None,
         }
     }
@@ -922,6 +1066,11 @@ impl App {
     fn subject(&self) -> Option<Subject> {
         if let Some(Page::Doc(d)) = self.pages.last() {
             return Some(d.subject.clone());
+        }
+        if let Some(Page::Services(m)) = self.pages.last()
+            && m.workload().is_some()
+        {
+            return m.subject(|kind| self.workload_kind(kind));
         }
         let (kind, row) = self.current_row()?;
         match kind {
@@ -947,8 +1096,21 @@ impl App {
         }
     }
 
+    /// The kind of a pod's owner, known only by its API name.
+    fn workload_kind(&self, api_kind: &str) -> Option<Kind> {
+        let mut all = Kind::ALL.into_iter().chain(self.custom.iter().flatten().copied());
+        all.find(|k| k.info().api_kind == api_kind)
+    }
+
     /// Enter: follow the resource to what it contains or selects.
     fn drill(&mut self) {
+        if let Some(Page::Services(m)) = self.pages.last()
+            && m.workload().is_some()
+        {
+            // Its own table, where it can be scaled and restarted, and Enter goes on to its pods.
+            let Some(s) = self.subject() else { return self.flash("this kind can't be opened") };
+            return self.open(Scope { fields: by_name(&s.name), ..Scope::new(s.kind, Some(s.ns)) }, None);
+        }
         let Some((kind, row)) = self.current_row() else { return };
         let (name, ns) = (row.name.to_string(), Some(row.ns.to_string()));
         let from = Some(format!("{}/{name}", kind.info().api_kind.to_lowercase()));
@@ -1048,7 +1210,9 @@ impl App {
     }
 
     fn open_logs(&mut self, previous: bool) {
-        let Some((kind, row)) = self.current_row() else { return };
+        let Some((kind, row)) = self.current_row() else {
+            return self.flash("logs open from a service or a pod");
+        };
         let mut target = Target { ns: row.ns.to_string(), labels: None, fields: None, container: None, previous };
         let mut title = row.name.to_string();
         match kind {
@@ -1178,6 +1342,16 @@ impl App {
     }
 }
 
+/// The tasks that keep one list current.
+fn start(client: &Client, scope: &Scope, id: u64, tx: &Sender<(u64, Update)>) -> Vec<JoinHandle<()>> {
+    let watcher = || Watcher { client: client.clone(), scope: scope.clone(), id, tx: tx.clone() };
+    let mut tasks = vec![tokio::spawn(scope.kind.watch(watcher()))];
+    if usage::has_usage(scope.kind) {
+        tasks.push(tokio::spawn(usage::poll(watcher())));
+    }
+    tasks
+}
+
 fn namespace_arg(ns: &str) -> Option<String> {
     (!matches!(ns, "all" | "*" | "-")).then(|| ns.into())
 }
@@ -1203,15 +1377,32 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use tokio::sync::mpsc::channel;
 
-    fn pod(ns: &str, name: &str) -> Op {
+    fn pod_cells(node: &str, owner: &str) -> Box<[Cell]> {
         let text = |s: &str| Cell::Text(s.into());
+        Box::new([
+            Cell::Ratio(1, 1),
+            text("Running"),
+            Cell::Num(0),
+            Cell::CpuUsed(None),
+            Cell::MemUsed(None),
+            text("10.0.0.1"),
+            text(node),
+            Cell::Cpu(500),
+            Cell::Mem(256),
+            Cell::Mem(0),
+            text(owner),
+        ])
+    }
+
+    fn pod(ns: &str, name: &str) -> Op {
         Op::Put(Row {
             ns: ns.into(),
             name: name.into(),
             created: 1000,
-            cells: Box::new([Cell::Ratio(1, 1), text("Running"), Cell::Num(0), text("10.0.0.1"), text("node-1")]),
+            cells: pod_cells("node-1", ""),
             health: Health::Good,
             target: None,
+            labels: None,
         })
     }
 
@@ -1232,7 +1423,8 @@ mod tests {
         let mut table = Table::default();
         table.apply(ops);
         let id = a.id();
-        a.watches.insert(scope.clone(), Watch { id, table, error: None, task: None, last_used: Instant::now() });
+        let w = Watch { id, table, error: None, no_usage: None, tasks: vec![], last_used: Instant::now() };
+        a.watches.insert(scope.clone(), w);
         a.open(scope, None);
         a.prepare();
     }
@@ -1296,6 +1488,7 @@ mod tests {
             cells: vec![Cell::Text("".into()); 5].into(),
             health: Health::Normal,
             target: Some("app=web".into()),
+            labels: None,
         });
         let mut a = app(Kind::Services, vec![svc, Op::Synced]);
         press(&mut a, "\n");
@@ -1330,6 +1523,7 @@ mod tests {
                 cells: vec![Cell::Num(1); n].into(),
                 health: Health::Normal,
                 target: None,
+                labels: None,
             });
             let mut a = app(kind, vec![row, Op::Synced]);
             assert!(screen(&mut a, 160, 6).contains('x'));
@@ -1343,7 +1537,10 @@ mod tests {
     fn named(name: &str, cells: usize) -> Vec<Op> {
         let cells = vec![Cell::Ratio(1, 3); cells].into();
         let (ns, name) = ("".into(), name.into());
-        vec![Op::Put(Row { ns, name, created: 0, cells, health: Health::Normal, target: None }), Op::Synced]
+        vec![
+            Op::Put(Row { ns, name, created: 0, cells, health: Health::Normal, target: None, labels: None }),
+            Op::Synced,
+        ]
     }
 
     #[tokio::test]
@@ -1391,7 +1588,7 @@ mod tests {
         press(&mut a, "\n");
         let s = scope(&a);
         assert_eq!((s.kind, s.fields.as_deref()), (Kind::Containers, Some("metadata.name=web")));
-        let mut row = named("main", 6);
+        let mut row = named("main", 8);
         if let Op::Put(r) = &mut row[0] {
             r.ns = "shop".into();
         }
@@ -1404,5 +1601,140 @@ mod tests {
         assert_eq!((l.title.as_str(), l.target.container.as_deref()), ("web/main", Some("main")));
         press(&mut a, "\x1b\x1b");
         assert_eq!(scope(&a).kind, Kind::Pods);
+    }
+
+    fn put(ns: &str, name: &str, cells: Vec<Cell>, health: Health, target: Option<&str>) -> Op {
+        let (ns, name, target) = (ns.into(), name.into(), target.map(Into::into));
+        Op::Put(Row { ns, name, created: 0, cells: cells.into(), health, target, labels: None })
+    }
+
+    fn node(name: &str, health: Health) -> Op {
+        let mut cells = vec![Cell::Text("Ready".into()); Kind::Nodes.info().columns.len()];
+        let mut set = |c, v| cells[Kind::Nodes.column(c).unwrap()] = v;
+        set("CPU", Cell::CpuUsed(None));
+        set("%CPU", Cell::CpuShare(None, 1000));
+        set("MEM", Cell::MemUsed(None));
+        set("%MEM", Cell::MemShare(None, 1024));
+        set("CPU/A", Cell::Cpu(1000));
+        set("MEM/A", Cell::Mem(1024));
+        put("", name, cells, health, None)
+    }
+
+    fn worker(name: &str, node: &str, owner: &str, labels: &str, health: Health) -> Op {
+        let mut op = put("shop", name, pod_cells(node, owner).into(), health, None);
+        if let Op::Put(r) = &mut op {
+            r.labels = Some(labels.into());
+        }
+        op
+    }
+
+    fn fill(a: &mut App, scope: Scope, mut ops: Vec<Op>) {
+        ops.push(Op::Synced);
+        let mut table = Table::default();
+        table.apply(ops);
+        let id = a.id();
+        let w = Watch { id, table, error: None, no_usage: None, tasks: vec![], last_used: Instant::now() };
+        a.watches.insert(scope, w);
+    }
+
+    #[tokio::test]
+    async fn cluster_map_adds_up_and_opens_nodes() {
+        let mut a = app(Kind::Pods, vec![]);
+        let [nodes, pods] = ClusterMap::scopes();
+        fill(&mut a, nodes.clone(), vec![node("n1", Health::Good), node("n2", Health::Good), node("n3", Health::Bad)]);
+        let pod = |name, node, health| worker(name, node, "", "", health);
+        let list = vec![
+            pod("a", "n1", Health::Good),
+            pod("b", "n2", Health::Good),
+            pod("c", "n2", Health::Bad),
+            pod("done", "n1", Health::Done),
+            pod("new", "", Health::Warn),
+        ];
+        fill(&mut a, pods, list);
+        press(&mut a, ":map\n");
+        let s = screen(&mut a, 120, 20);
+        assert!(s.contains("% of CPU requested") && s.contains("3 nodes  ✕ 1 not ready"), "{s}");
+        assert!(s.contains("CPU 50% requested") && s.contains("1 without a node"), "{s}");
+        assert!(s.contains("requested 500m (50%)  of 1000m"), "{s}");
+        // Usage replaces requests as soon as it is known.
+        let id = a.watches[&nodes].id;
+        let used = [(("".into(), "n1".into()), crate::store::Used { cpu: 950, mem: 100 })].into();
+        a.on_update(id, Update::Usage(Ok(used)));
+        std::thread::sleep(Duration::from_millis(260));
+        a.prepare();
+        let s = screen(&mut a, 120, 20);
+        assert!(s.contains("% of CPU used") && s.contains(" 95") && s.contains("  ?"), "{s}");
+        press(&mut a, "pw");
+        let order = |a: &App| match a.pages.last() {
+            Some(Page::Cluster(m)) => m.tiles.iter().map(|t| t.row.name.to_string()).collect::<Vec<_>>(),
+            _ => panic!("not a map"),
+        };
+        assert_eq!(order(&a), ["n3", "n2", "n1"]);
+        press(&mut a, "/n2\n\n");
+        assert_eq!(scope(&a).fields.as_deref(), Some("spec.nodeName=n2"));
+        press(&mut a, "\x1b\x1b");
+        assert_eq!(order(&a).len(), 3, "escape goes back, then clears the filter");
+    }
+
+    #[tokio::test]
+    async fn service_map_follows_traffic() {
+        let mut a = app(Kind::Pods, vec![]);
+        a.ns = Some("shop".into());
+        let [services, ingresses, pods] = ServiceMap::new(a.ns.clone()).scopes();
+        let svc = |name, selector| put("shop", name, vec![Cell::Text("".into()); 5], Health::Normal, selector);
+        let list = vec![svc("web", Some("app=web")), svc("idle", Some("app=idle")), svc("api", None)];
+        fill(&mut a, services, list);
+        let routes = "web\tshop.io/\ngone\tshop.io/old";
+        fill(&mut a, ingresses, vec![put("shop", "ing", vec![Cell::Text("".into()); 3], Health::Normal, Some(routes))]);
+        let list = vec![
+            worker("w1", "n1", "Deployment/web", "app=web,v=1", Health::Good),
+            worker("w2", "n1", "Deployment/web", "app=web,v=1", Health::Bad),
+            worker("w3", "n1", "Deployment/canary", "app=web,v=2", Health::Good),
+            worker("x", "n1", "Deployment/other", "app=website", Health::Good),
+        ];
+        fill(&mut a, pods, list);
+        press(&mut a, ":svcmap\n");
+        let s = screen(&mut a, 130, 14);
+        for want in ["shop.io/old → ✕ gone  → ✕ this service doesn't exist", "idle", "✕ no pods match", "no selector"]
+        {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        assert!(s.contains("Deployment/canary → ✓ ■ 1/1") && s.contains("Deployment/web    → ! ■□ 1/2"), "{s}");
+        assert!(!s.contains("other") && s.contains("✕ 2 without ready pods"), "{s}");
+        // api, gone, idle, web: down to web, then across and back.
+        press(&mut a, "jjj");
+        assert_eq!(a.subject().unwrap().to_string(), "Service shop/web");
+        a.on_key(KeyCode::Left.into());
+        assert_eq!(a.subject().unwrap().to_string(), "Ingress shop/ing");
+        a.on_key(KeyCode::Right.into());
+        a.on_key(KeyCode::Right.into());
+        assert_eq!(a.subject().unwrap().to_string(), "Deployment shop/canary");
+        press(&mut a, "\n");
+        assert_eq!((scope(&a).kind, scope(&a).fields.as_deref()), (Kind::Deployments, Some("metadata.name=canary")));
+        press(&mut a, "\x1b/idle\n\n");
+        assert_eq!(scope(&a).labels.as_deref(), Some("app=idle"));
+    }
+
+    #[tokio::test]
+    async fn maps_draw_at_any_size() {
+        let mut a = app(Kind::Pods, vec![]);
+        for command in [":map\n", ":svcmap\n"] {
+            press(&mut a, command);
+            for (w, h) in [(1, 1), (5, 3), (20, 5), (90, 12), (300, 80)] {
+                screen(&mut a, w, h);
+            }
+            let [nodes, pods] = ClusterMap::scopes();
+            fill(&mut a, nodes, (0..700).map(|i| node(&format!("node-{i:03}"), Health::Good)).collect());
+            let pod = |i| worker(&format!("p{i}"), "node-001", "Deployment/web", "app=web", Health::Good);
+            fill(&mut a, pods, (0..50).map(pod).collect());
+            let svc =
+                |i| put("shop", &format!("s{i}"), vec![Cell::Text("".into()); 5], Health::Normal, Some("app=web"));
+            fill(&mut a, Scope::new(Kind::Services, None), (0..99).map(svc).collect());
+            a.prepare();
+            for (w, h) in [(300, 80), (90, 12), (20, 5), (5, 3), (1, 1)] {
+                screen(&mut a, w, h);
+                press(&mut a, "Gkjg");
+            }
+        }
     }
 }

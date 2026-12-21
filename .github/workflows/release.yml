@@ -7,18 +7,21 @@ jobs:
     strategy:
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          # One job for both: macOS machines can take a long time to become free.
+          - { targets: aarch64-apple-darwin x86_64-apple-darwin, os: macos-latest }
+          - { targets: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { targets: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - run: tar -czf kroak-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release kroak
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.targets }}
+      - run: |
+          for t in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$t"
+            tar -czf "kroak-$t.tar.gz" -C "target/$t/release" kroak
+          done
       - uses: actions/upload-artifact@v7
-        with: { name: "${{ matrix.target }}", path: "*.tar.gz", if-no-files-found: error }
+        with: { name: "${{ matrix.os }}", path: "*.tar.gz", if-no-files-found: error }
   publish:
     needs: build
     runs-on: ubuntu-latest

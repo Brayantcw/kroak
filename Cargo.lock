@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "kroak"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

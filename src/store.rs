@@ -11,6 +11,42 @@ pub enum Cell {
     Ratio(u32, u32),
     /// Unix seconds, shown as an age. 0 means unknown.
     Time(i64),
+    /// A requested or available amount. 0 means not set.
+    Cpu(u32),
+    Mem(u32),
+    // What is in use, alone or as a share of an amount. Filled in by `Row::set_used`.
+    CpuUsed(Option<u32>),
+    MemUsed(Option<u32>),
+    CpuShare(Option<u32>, u32),
+    MemShare(Option<u32>, u32),
+}
+
+/// CPU in thousandths of a core, memory in MiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub cpu: u32,
+    pub mem: u32,
+}
+
+pub fn percent(used: u32, of: u32) -> Option<u32> {
+    (of > 0).then(|| (used as u64 * 100 / of as u64).min(999) as u32)
+}
+
+/// How worrying a percentage of a node's capacity is.
+pub fn pressure(percent: u32) -> Health {
+    match percent {
+        90.. => Health::Bad,
+        70.. => Health::Warn,
+        _ => Health::Good,
+    }
+}
+
+pub fn write_cpu(out: &mut String, milli: u32) {
+    let _ = if milli < 10_000 { write!(out, "{milli}m") } else { write!(out, "{:.1}", milli as f64 / 1000.0) };
+}
+
+pub fn write_mem(out: &mut String, mib: u32) {
+    let _ = if mib < 10_240 { write!(out, "{mib}Mi") } else { write!(out, "{:.1}Gi", mib as f64 / 1024.0) };
 }
 
 impl Cell {
@@ -20,6 +56,21 @@ impl Cell {
             Cell::Num(n) => drop(write!(out, "{n}")),
             Cell::Ratio(a, b) => drop(write!(out, "{a}/{b}")),
             Cell::Time(t) => write_age(out, *t, now),
+            Cell::Cpu(0) | Cell::Mem(0) | Cell::CpuUsed(None) | Cell::MemUsed(None) => out.push('-'),
+            Cell::Cpu(n) | Cell::CpuUsed(Some(n)) => write_cpu(out, *n),
+            Cell::Mem(n) | Cell::MemUsed(Some(n)) => write_mem(out, *n),
+            Cell::CpuShare(..) | Cell::MemShare(..) => match self.share() {
+                Some(p) => drop(write!(out, "{p}%")),
+                None => out.push('-'),
+            },
+        }
+    }
+
+    /// The percentage shown by a share.
+    pub fn share(&self) -> Option<u32> {
+        match self {
+            Cell::CpuShare(used, of) | Cell::MemShare(used, of) => percent((*used)?, *of),
+            _ => None,
         }
     }
 
@@ -34,6 +85,11 @@ impl Cell {
             }
             // Sorted as an age: the youngest comes first.
             (Cell::Time(a), Cell::Time(b)) => b.cmp(a),
+            (Cell::Cpu(a), Cell::Cpu(b)) | (Cell::Mem(a), Cell::Mem(b)) => a.cmp(b),
+            (Cell::CpuUsed(a), Cell::CpuUsed(b)) | (Cell::MemUsed(a), Cell::MemUsed(b)) => a.cmp(b),
+            (Cell::CpuShare(..), Cell::CpuShare(..)) | (Cell::MemShare(..), Cell::MemShare(..)) => {
+                self.share().cmp(&other.share())
+            }
             _ => Ordering::Equal,
         }
     }
@@ -82,7 +138,10 @@ pub struct Row {
     pub cells: Box<[Cell]>,
     pub health: Health,
     /// What Enter follows: a pod selector, or a UID for owner lookups.
+    /// For an ingress, its routes: one `service<tab>host/path` per line.
     pub target: Option<Box<str>>,
+    /// A pod's labels as `a=b,c=d`, to match against service selectors.
+    pub labels: Option<Arc<str>>,
 }
 
 pub type Key = (Arc<str>, Arc<str>);
@@ -90,6 +149,23 @@ pub type Key = (Arc<str>, Arc<str>);
 impl Row {
     pub fn key(&self) -> Key {
         (self.ns.clone(), self.name.clone())
+    }
+
+    fn set_used(&mut self, used: Option<&Used>) {
+        let (cpu, mem) = (used.map(|u| u.cpu), used.map(|u| u.mem));
+        for c in &mut self.cells {
+            match c {
+                Cell::CpuUsed(v) | Cell::CpuShare(v, _) => *v = cpu,
+                Cell::MemUsed(v) | Cell::MemShare(v, _) => *v = mem,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn used(&self) -> Option<Used> {
+        let cpu = self.cells.iter().find_map(|c| if let Cell::CpuUsed(v) = c { *v } else { None })?;
+        let mem = self.cells.iter().find_map(|c| if let Cell::MemUsed(v) = c { *v } else { None })?;
+        Some(Used { cpu, mem })
     }
 }
 
@@ -106,6 +182,8 @@ pub enum Op {
 #[derive(Default)]
 pub struct Table {
     rows: HashMap<Key, (Arc<Row>, u32)>,
+    /// Kept apart from the rows, because the two arrive in any order.
+    used: HashMap<Key, Used>,
     epoch: u32,
     pub synced: bool,
     /// Bumped on each change, so views know when to rebuild.
@@ -118,7 +196,13 @@ impl Table {
         for op in ops {
             match op {
                 Op::Begin => self.epoch += 1,
-                Op::Put(row) => drop(self.rows.insert(row.key(), (Arc::new(row), self.epoch))),
+                Op::Put(mut row) => {
+                    let key = row.key();
+                    if !self.used.is_empty() {
+                        row.set_used(self.used.get(&key));
+                    }
+                    self.rows.insert(key, (Arc::new(row), self.epoch));
+                }
                 Op::Delete(key) => drop(self.rows.remove(&key)),
                 Op::Synced => {
                     let epoch = self.epoch;
@@ -129,8 +213,20 @@ impl Table {
         }
     }
 
+    pub fn set_used(&mut self, used: HashMap<Key, Used>) {
+        self.version += 1;
+        self.used = used;
+        for (key, (row, _)) in &mut self.rows {
+            Arc::make_mut(row).set_used(self.used.get(key));
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = &Arc<Row>> {
+        self.rows.values().map(|(r, _)| r)
     }
 
     /// Rows that pass `filter`, in `sort` order.
@@ -190,7 +286,7 @@ impl Filter {
         self.0.iter().all(|(want, term)| contains(text, term) == *want)
     }
 
-    fn matches(&self, row: &Row) -> bool {
+    pub fn matches(&self, row: &Row) -> bool {
         self.0.iter().all(|(want, term)| {
             let hit = contains(&row.name, term)
                 || contains(&row.ns, term)
@@ -237,6 +333,7 @@ pub mod tests {
             cells: Box::new([Cell::Num(restarts), Cell::Text("Running".into())]),
             health: Health::Good,
             target: None,
+            labels: None,
         }
     }
     fn names(t: &Table, f: &str, by: SortBy, desc: bool) -> Vec<String> {
@@ -261,6 +358,33 @@ pub mod tests {
         assert_eq!(names(&t, "PROD !web", SortBy::Name, false), ["api"]);
         assert_eq!(names(&t, "running dev", SortBy::Name, false), ["api"]);
         assert!(names(&t, "nope", SortBy::Name, false).is_empty());
+    }
+
+    #[test]
+    fn usage_and_rows_arrive_in_any_order() {
+        let node = |name: &str| {
+            let cells = [Cell::CpuUsed(None), Cell::CpuShare(None, 4000), Cell::MemUsed(None), Cell::MemShare(None, 0)];
+            Op::Put(Row { cells: cells.into(), ..row("", name, 0) })
+        };
+        let mut t = Table::default();
+        t.apply(vec![node("a")]);
+        let used = Used { cpu: 1000, mem: 20480 };
+        t.set_used(["a", "b"].map(|n| (("".into(), n.into()), used)).into());
+        t.apply(vec![node("b"), node("c")]);
+        let text = |r: &Arc<Row>| {
+            let mut s = String::new();
+            r.cells.iter().for_each(|c| {
+                c.write(&mut s, 0);
+                s.push(' ');
+            });
+            s
+        };
+        let rows = t.select(&Filter::default(), Sort { by: SortBy::Cell(1), desc: true });
+        assert_eq!(
+            rows.iter().map(text).collect::<Vec<_>>(),
+            ["1000m 25% 20.0Gi - ", "1000m 25% 20.0Gi - ", "- - - - "]
+        );
+        assert_eq!((rows[0].used(), rows[2].used()), (Some(used), None));
     }
 
     #[test]
