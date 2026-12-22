@@ -111,7 +111,7 @@ Download a build for macOS or Linux (Apple silicon, Intel and ARM) from the [rel
 # Pick one: aarch64-apple-darwin, x86_64-apple-darwin,
 #           x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 TARGET=aarch64-apple-darwin
-curl -L https://github.com/Brayantcw/kroak/releases/download/v0.1.0-alpha.2/kroak-$TARGET.tar.gz | tar -xz
+curl -L https://github.com/Brayantcw/kroak/releases/download/v0.1.0-alpha.3/kroak-$TARGET.tar.gz | tar -xz
 ./kroak --version
 ```
 
@@ -170,7 +170,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 - [x] Live tables, YAML, contexts, namespaces
 - [x] Logs, describe, edit, scale, restart, delete, relations, custom resources, shell
 - [x] Cluster map, service map, CPU and memory
-- [x] Port-forward, node usage (on `main`, not in a release yet)
+- [x] Port-forward, node usage
 - [ ] Themes, key configuration
 - [ ] Traces
 
