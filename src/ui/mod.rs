@@ -6,6 +6,7 @@ pub mod theme;
 
 use crate::app::{App, Check, DocView, Link, Mode, Page, Review, TableView};
 use crate::k8s::{actions::Action, watch::Scope};
+use crate::keys::ACTIONS;
 use crate::logview::LogView;
 use crate::maps::{ClusterMap, Measure};
 use crate::store::{Health, SortBy, contains, pressure, write_age};
@@ -26,7 +27,7 @@ const SPLASH_AFTER: Duration = Duration::from_millis(400);
 
 pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
     // On a short terminal, the list needs the second row more.
-    let footer = if f.area().height >= 14 { 2 } else { 1 };
+    let footer = if f.area().height >= 14 && !app.in_shell() { 2 } else { 1 };
     let [top, body, bottom] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(footer)]).areas(f.area());
     f.render_widget(status_line(app), top);
@@ -34,6 +35,7 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().dim());
     let inner = block.inner(body);
     app.height = inner.height as usize;
+    (app.screen, app.area) = (f.area(), inner);
     let title = title(app);
     f.render_widget(block.title_style(Style::new().not_dim()).title(title), body);
 
@@ -42,13 +44,14 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
         && !local
     {
         let title = format!("Can't reach {}", if app.context.is_empty() { "a cluster" } else { &app.context });
-        problem(f, inner, &title, e, "ctrl+r to retry, or :ctx to choose another context");
+        problem(f, inner, &title, e, &format!("{} to retry, or :ctx to choose another context", key(app, "{reload}")));
     } else if matches!(app.link, Link::Connecting) && !local {
         if app.link_since.elapsed() > SPLASH_AFTER {
             let text = vec![Line::from(format!("Connecting to {}…", app.context)), Line::default()];
             picture(f, inner, &theme::WAITING, text);
         }
     } else {
+        let retry = key(app, "{reload}");
         let App { pages, watches, .. } = app;
         match pages.last_mut() {
             Some(Page::Table(v)) => {
@@ -57,7 +60,13 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
                 let error = watch.and_then(|w| w.error.as_deref());
                 if let (true, Some(e)) = (v.rows.is_empty(), error) {
                     let title = format!("Can't list {}", v.scope.kind.info().title);
-                    problem(f, inner, &title, e, "try a namespace, like :pods my-namespace, or ctrl+r to retry");
+                    problem(
+                        f,
+                        inner,
+                        &title,
+                        e,
+                        &format!("try a namespace, like :pods my-namespace, or {retry} to retry"),
+                    );
                 } else if v.rows.is_empty() {
                     f.render_widget(empty(watch.is_some_and(|w| w.table.synced), &v.filter), inner);
                 } else {
@@ -92,18 +101,40 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
                     _ => app.height = maps::services(f, inner, m),
                 }
             }
+            Some(Page::Shell(s)) => {
+                if let Some(at) = s.draw(f.buffer_mut(), inner) {
+                    f.set_cursor_position(at);
+                }
+                if let Some(status) = &s.status {
+                    f.render_widget(status.as_str().dim(), inner);
+                }
+            }
             None => {}
         }
     }
     self::footer(f, bottom, app);
     match &app.mode {
-        Mode::Help => help(f),
-        Mode::Confirm { .. } | Mode::Scale(..) | Mode::Forward(..) => question(f, app),
+        Mode::Help => {
+            let block = Block::bordered().border_type(BorderType::Rounded).title(" keys (any key closes) ");
+            app.area = popup(f, hints::help(&app.config.keys), 80, block);
+        }
+        Mode::Confirm { .. } | Mode::Scale(..) | Mode::Forward(..) | Mode::NodeShell(_) | Mode::Rebind(_) => {
+            app.area = question(f, app);
+        }
         _ => {}
     }
     if !*theme::COLOR {
         theme::strip(f.buffer_mut());
     }
+    if let Some(s) = &mut app.selection {
+        s.screen.get_or_insert_with(|| f.buffer_mut().clone());
+        s.draw(f.buffer_mut());
+    }
+}
+
+/// The user's keys for some actions, in words.
+fn key(app: &App, template: &str) -> String {
+    app.config.keys.text(template).unwrap_or_else(|| "a key".into())
 }
 
 /// Why there is nothing to see.
@@ -260,6 +291,13 @@ fn title(app: &App) -> Line<'static> {
             }
             page_state(app, &m.scopes(), &m.filter, m.lines.len(), &mut s);
         }
+        Some(Page::Shell(v)) => {
+            s.push("shell".fg(WATER).bold());
+            s.push(format!(" {}", v.title).into());
+            if v.scrolled() > 0 {
+                s.push(format!(" {} lines back", v.scrolled()).fg(FIREFLY));
+            }
+        }
         None => {}
     }
     s.push(" ".into());
@@ -309,7 +347,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// A yes/no or a number, in the middle of the screen.
-fn question(f: &mut Frame, app: &App) {
+fn question(f: &mut Frame, app: &App) -> Rect {
     let mut lines = vec![Line::default()];
     let danger = match &app.mode {
         Mode::Confirm { subject, action, typed } => {
@@ -359,19 +397,43 @@ fn question(f: &mut Frame, app: &App) {
             lines.push(hints::keys(if offer.ports.len() > 1 { &KEYS } else { &KEYS[1..] }));
             false
         }
-        _ => return,
+        Mode::NodeShell(name) => {
+            lines.push(Line::from(vec![" Open a shell on node ".into(), name.as_str().bold(), " ?".into()]));
+            lines.push(Line::from(format!(" in context {}", app.context)).dim());
+            lines.push(Line::default());
+            lines.push(Line::from(" You will be root on the host. This starts a privileged pod"));
+            let ns = &app.config.node_namespace;
+            lines.push(Line::from(format!(" in namespace {ns}, and deletes it when you leave.")));
+            lines.push(Line::default());
+            lines.push(hints::keys(&[("y", "yes"), ("n", "no")]));
+            false
+        }
+        Mode::Rebind(action) => {
+            let a = &ACTIONS[*action];
+            lines.push(Line::from(vec![" Press the new key for ".into(), a.id.bold()]));
+            lines.push(Line::from(format!(" {}", a.does)).dim());
+            lines.push(Line::default());
+            lines.push(Line::from(format!(" Now: {}", app.config.keys.keys(*action))));
+            lines.push(Line::default());
+            lines.push(hints::keys(&[("esc", "cancel")]));
+            false
+        }
+        _ => return app.area,
     };
     let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
     let border = Style::new().fg(if danger { CORAL } else { WATER });
-    popup(f, lines, width.max(40), Block::bordered().border_type(BorderType::Rounded).border_style(border));
+    popup(f, lines, width.max(40), Block::bordered().border_type(BorderType::Rounded).border_style(border))
 }
 
-fn popup(f: &mut Frame, lines: Vec<Line>, width: u16, block: Block) {
+/// Returns where its text is.
+fn popup(f: &mut Frame, lines: Vec<Line>, width: u16, block: Block) -> Rect {
     let screen = f.area();
     let (w, h) = (width.min(screen.width), (lines.len() as u16 + 2).min(screen.height));
     let area = Rect::new((screen.width - w) / 2, (screen.height - h) / 2, w, h);
+    let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(block), area);
+    inner
 }
 
 fn table(buf: &mut Buffer, area: Rect, v: &mut TableView, now: i64) {
@@ -671,9 +733,4 @@ fn highlight(line: &str) -> Vec<(&str, Style)> {
     let comment = value.trim_start().starts_with('#');
     out.push((value, if comment { Style::new().dim() } else { Style::new() }));
     out
-}
-
-fn help(f: &mut Frame) {
-    let block = Block::bordered().border_type(BorderType::Rounded).title(" keys (any key closes) ");
-    popup(f, hints::help(), 80, block);
 }

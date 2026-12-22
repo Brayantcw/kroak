@@ -1,7 +1,11 @@
 mod app;
+mod config;
 mod k8s;
+mod keys;
 mod logview;
 mod maps;
+mod mouse;
+mod shellview;
 mod store;
 mod ui;
 mod yaml;
@@ -17,11 +21,13 @@ use futures::StreamExt;
 use k8s::{
     kinds::Kind,
     logs::LogEvent,
+    shell::ShellEvent,
     watch::{Scope, Update, Watcher},
 };
 use kube::config::Kubeconfig;
 use maps::Map;
-use std::{path::PathBuf, time::Duration};
+use mouse::Capture;
+use std::{path::PathBuf, sync::Once, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
@@ -29,6 +35,8 @@ use tokio::{
 };
 
 const FRAME: Duration = Duration::from_millis(33);
+/// In a shell, what you type comes back from the cluster and should show at once.
+const SHELL_FRAME: Duration = Duration::from_millis(8);
 
 /// A fast Kubernetes terminal UI built for big clusters.
 #[derive(Parser)]
@@ -78,6 +86,7 @@ async fn main() -> Result<()> {
     let (msg, msgs) = mpsc::channel(64);
     let (watch, watches) = mpsc::channel(64);
     let (logs, log_events) = mpsc::channel(64);
+    let (shell, shell_events) = mpsc::channel(16);
     let context = args.context.clone();
     if args.probe {
         let context = context.or(kubeconfig.current_context.clone()).context("no context selected")?;
@@ -85,8 +94,7 @@ async fn main() -> Result<()> {
         return probe(kubeconfig, context, Scope::new(kind, ns)).await;
     }
 
-    let mut app = App::new(kubeconfig, Senders { msg, watch, logs });
-    app.kubeconfig_path = args.kubeconfig;
+    let mut app = App::new(kubeconfig, Senders { msg, watch, logs, shell });
     app.read_only = args.read_only;
     match context.or(app.default_context()) {
         Some(c) => {
@@ -107,26 +115,45 @@ async fn main() -> Result<()> {
         None => app.open(Scope::new(Kind::Contexts, None), None),
     }
 
-    let mut terminal = open_terminal();
-    let result = run(&mut terminal, &mut app, Inbox { msgs, watches, log_events }).await;
+    app.config_path = config::path();
+    app.load_config();
+
+    let mut terminal = open_terminal(app.config.copy_on_select);
+    let result = run(&mut terminal, &mut app, Inbox { msgs, watches, log_events, shell_events }).await;
+    let shells = app.close_shells();
     // First, so edit drafts are removed even if the terminal is already gone.
     drop(app);
-    if !close_terminal() {
+    let closed = close_terminal();
+    // Shells on nodes delete their pod.
+    let _ = tokio::time::timeout(Duration::from_secs(20), futures::future::join_all(shells)).await;
+    if !closed {
         // The window is closed. Dropping the terminal would print an error to it and panic.
         std::process::exit(1);
     }
     result
 }
 
-fn open_terminal() -> ratatui::DefaultTerminal {
+fn open_terminal(mouse: bool) -> ratatui::DefaultTerminal {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Or the terminal would go on printing codes for every click.
+            let _ = execute!(std::io::stdout(), Capture(false));
+            next(info);
+        }));
+    });
     let terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    if mouse {
+        let _ = execute!(std::io::stdout(), Capture(true));
+    }
     terminal
 }
 
 /// False if there is no terminal any more.
 fn close_terminal() -> bool {
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), Capture(false), DisableBracketedPaste);
     // Not `restore`: it prints on failure, which panics once the window is closed.
     ratatui::try_restore().is_ok()
 }
@@ -135,6 +162,7 @@ struct Inbox {
     msgs: mpsc::Receiver<Msg>,
     watches: mpsc::Receiver<(u64, Update)>,
     log_events: mpsc::Receiver<(u64, LogEvent)>,
+    shell_events: mpsc::Receiver<(u64, ShellEvent)>,
 }
 
 impl Inbox {
@@ -144,6 +172,7 @@ impl Inbox {
             Some(msg) = self.msgs.recv() => app.on_msg(msg),
             Some((id, update)) = self.watches.recv() => app.on_update(id, update),
             Some((id, event)) = self.log_events.recv() => app.on_log(id, event),
+            Some((id, event)) = self.shell_events.recv() => app.on_shell(id, event),
         }
     }
 }
@@ -164,9 +193,12 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App, mut inbox: 
             drop(events);
             close_terminal();
             step_aside(app, &mut inbox, what).await;
-            *terminal = open_terminal();
+            *terminal = open_terminal(app.config.copy_on_select);
             events = EventStream::new();
             frame = Some(Instant::now());
+        }
+        if let Some(text) = app.clipboard.take() {
+            mouse::copy_by_terminal(&text);
         }
         let due = frame;
         tokio::select! {
@@ -176,16 +208,25 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App, mut inbox: 
                 match event {
                     Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => app.on_key(k),
                     Some(Ok(Event::Paste(text))) => app.on_paste(&text),
+                    Some(Ok(Event::Mouse(m))) => {
+                        app.on_mouse(m);
+                        // Keep what was on screen when a selection begins.
+                        if app.selection.as_ref().is_some_and(|s| s.screen.is_none()) {
+                            draw(terminal, app)?;
+                        }
+                    }
+                    Some(Ok(Event::Resize(..))) => app.selection = None,
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
                     None => return Ok(()),
                 }
-                frame = Some(Instant::now());
+                // Leaves a moment for the shell's answer, to draw once and not twice.
+                let wait = if app.in_shell() { SHELL_FRAME } else { Duration::ZERO };
+                frame = Some(Instant::now() + wait);
             }
             _ = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                 app.prepare();
-                let now = jiff::Timestamp::now().as_second();
-                terminal.draw(|f| ui::draw(f, app, now))?;
+                draw(terminal, app)?;
                 frame = None;
                 last = Instant::now();
             }
@@ -195,29 +236,31 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App, mut inbox: 
             }
             _ = hangup.recv() => app.quit = true,
             _ = terminate.recv() => app.quit = true,
-            _ = inbox.deliver(app) => frame = frame.or(Some(last + FRAME)),
+            _ = inbox.deliver(app) => {
+                let due = last + if app.in_shell() { SHELL_FRAME } else { FRAME };
+                frame = Some(frame.map_or(due, |f| f.min(due)));
+            }
         }
     }
     Ok(())
 }
 
-/// Runs an editor or shell in our place, while still receiving cluster updates.
+fn draw(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+    let now = jiff::Timestamp::now().as_second();
+    terminal.draw(|f| ui::draw(f, app, now)).map(drop)
+}
+
+/// Runs an editor in our place, while still receiving cluster updates.
 async fn step_aside(app: &mut App, inbox: &mut Inbox, what: Suspend) {
-    let (mut command, name) = match &what {
-        Suspend::Edit(edit) => {
-            let set = |v: &str| std::env::var(v).ok().filter(|v| !v.trim().is_empty());
-            let editor = set("KUBE_EDITOR").or(set("VISUAL")).or(set("EDITOR")).unwrap_or("vi".into());
-            // Through a shell, since editors are often set with arguments ("code --wait").
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&edit.path);
-            (c, editor)
-        }
-        Suspend::Shell(args) => {
-            let mut c = tokio::process::Command::new("kubectl");
-            c.args(args);
-            (c, "kubectl".into())
-        }
+    let path = match &what {
+        Suspend::Edit(edit) => &edit.path,
+        Suspend::Config(path) => path,
     };
+    let set = |v: &str| std::env::var(v).ok().filter(|v| !v.trim().is_empty());
+    let name = set("KUBE_EDITOR").or(set("VISUAL")).or(set("EDITOR")).unwrap_or("vi".into());
+    // Through a shell, since editors are often set with arguments ("code --wait").
+    let mut command = tokio::process::Command::new("sh");
+    command.arg("-c").arg(format!("{name} \"$1\"")).arg("sh").arg(path);
     let result = match command.spawn() {
         Err(e) => Err(format!("could not start {name}: {e}")),
         Ok(mut child) => loop {
@@ -235,9 +278,8 @@ async fn step_aside(app: &mut App, inbox: &mut Inbox, what: Suspend) {
     };
     match (what, result) {
         (Suspend::Edit(edit), result) => app.edit_finished(edit, result),
-        // Shells return the last command's status, which is not our problem.
-        (Suspend::Shell(_), Err(e)) if e.starts_with("could not") => app.flash(e),
-        (Suspend::Shell(_), _) => {}
+        (Suspend::Config(_), Err(e)) => app.flash(e),
+        (Suspend::Config(_), Ok(())) => app.load_config(),
     }
 }
 

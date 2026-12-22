@@ -37,6 +37,8 @@ pub enum Kind {
     Events,
     /// Port-forwards of this session.
     Forwards,
+    /// What our own keys do.
+    Keys,
     /// The containers of one pod.
     Containers,
     /// What an object is connected to.
@@ -74,7 +76,7 @@ const fn info(
 
 impl Kind {
     /// Built-in kinds that can be opened by name.
-    pub const ALL: [Kind; 20] = {
+    pub const ALL: [Kind; 21] = {
         use Kind::*;
         [
             Contexts,
@@ -97,6 +99,7 @@ impl Kind {
             ServiceAccounts,
             Events,
             Forwards,
+            Keys,
         ]
     };
 
@@ -106,6 +109,9 @@ impl Kind {
         match self {
             Kind::Custom(info) => info,
             Kind::Relations => i!("relations", &[], "", "", "", false, &["RELATION", "KIND", "NAMESPACE"]),
+            Kind::Keys => {
+                i!("keys", &["config", "keybindings", "settings"], "", "", "", false, &["KEY", "DEFAULT", "DOES"])
+            }
             Kind::Forwards => {
                 const COLUMNS: &[&str] = &["STATUS", "LOCAL", "PORT", "OPEN", "TOTAL", "CONTEXT"];
                 i!("portforwards", &["pf", "portforward", "forwards"], "", "", "", false, COLUMNS)
@@ -244,7 +250,7 @@ impl Kind {
 
     /// Lists something of our own, not of the cluster.
     pub fn is_local(self) -> bool {
-        matches!(self, Kind::Contexts | Kind::Forwards)
+        matches!(self, Kind::Contexts | Kind::Forwards | Kind::Keys)
     }
 
     /// Where a column is in a row's cells.
@@ -292,7 +298,7 @@ impl Kind {
 
     pub async fn watch(self, w: Watcher) {
         match self {
-            Kind::Contexts | Kind::Forwards => {}
+            Kind::Contexts | Kind::Forwards | Kind::Keys => {}
             Kind::Relations => super::relations::run(w).await,
             Kind::Containers => w.run_many(containers).await,
             Kind::Custom(_) => w.run(metadata_only).await,

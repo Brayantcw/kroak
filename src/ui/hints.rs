@@ -8,6 +8,7 @@ use super::theme::{FROG, WATER};
 use crate::{
     app::{App, Check, Link, Mode, Page},
     k8s::kinds::Kind,
+    keys::Keymap,
     maps::Measure,
 };
 use ratatui::{
@@ -16,6 +17,7 @@ use ratatui::{
 };
 
 pub struct Hint {
+    /// Names of actions in braces stand for their keys.
     key: &'static str,
     label: &'static str,
     /// The choice that is active now, among several.
@@ -45,30 +47,28 @@ pub fn rows(app: &App, width: usize) -> [Line<'static>; 2] {
     let (what, first) = first(app);
     let second = second(app);
     let caption = what.len().max("view".len()) + 1;
-    [line(&what, caption, first, width), line("view", caption, second, width)]
+    let keys = &app.config.keys;
+    [line(&what, caption, first, width, keys), line("view", caption, second, width, keys)]
 }
 
-fn line(what: &str, caption: usize, hints: Vec<Hint>, width: usize) -> Line<'static> {
+fn line(what: &str, caption: usize, hints: Vec<Hint>, width: usize, keys: &Keymap) -> Line<'static> {
+    let stays = hints.last().is_some_and(|h| h.key == HELP_KEY);
+    let mut hints: Vec<_> = hints.into_iter().filter_map(|h| Some((keys.text(h.key)?, h.label, h.on))).collect();
     if hints.is_empty() {
         return Line::default();
     }
-    let size = |h: &Hint| h.key.chars().count() + h.label.chars().count() + 5;
-    let last = hints.last().filter(|h| h.key == "?").map_or(0, size);
-    let mut used = caption + 1 + last;
+    let size = |h: &(String, &str, bool)| h.0.chars().count() + h.1.chars().count() + 5;
+    let last = if stays { hints.pop() } else { None };
+    let mut used = caption + 1 + last.as_ref().map_or(0, size);
+    // The first ones matter most, so stop at the first that doesn't fit.
+    let shown = hints.into_iter().take_while(|h| {
+        used += size(h);
+        used <= width
+    });
     let mut line = Line::from(format!(" {what:<caption$}").dim());
-    let n = hints.len();
-    for (i, h) in hints.into_iter().enumerate() {
-        let is_last = last > 0 && i + 1 == n;
-        if !is_last {
-            if used + size(&h) > width {
-                // Later ones matter less, so don't fill the gap with a shorter one.
-                used = width;
-                continue;
-            }
-            used += size(&h);
-        }
-        line.push_span(cap(h.key, h.on));
-        line.push_span(format!(" {}  ", h.label));
+    for (key, label, on) in shown.collect::<Vec<_>>().into_iter().chain(last) {
+        line.push_span(cap(&key, on));
+        line.push_span(format!(" {label}  "));
     }
     line
 }
@@ -100,32 +100,39 @@ fn first(app: &App) -> (String, Vec<Hint>) {
     let when = |yes: bool, h: Hint| yes.then_some(h);
     match app.pages.last() {
         _ if matches!(app.link, Link::Down(_)) && !app.shows_local() => {
-            ("offline".into(), vec![hint("ctrl+r", "try again")])
+            ("offline".into(), vec![hint("{reload}", "try again")])
         }
         Some(Page::Doc(d)) => {
             let secret = !d.describe && d.subject.kind == Kind::Secrets;
             let all = [
-                when(write, hint("e", "edit")),
-                when(secret, hint("x", if d.reveal { "hide values" } else { "show values" })),
+                when(write, hint("{edit}", "edit")),
+                when(secret, hint("{reveal}", if d.reveal { "hide values" } else { "show values" })),
                 when(
                     !d.describe,
-                    hint("m", if d.managed_fields { "hide managed fields" } else { "show managed fields" }),
+                    hint(
+                        "{managed-fields}",
+                        if d.managed_fields { "hide managed fields" } else { "show managed fields" },
+                    ),
                 ),
-                Some(hint("ctrl+r", "reload")),
-                when(!d.search.is_empty(), hint("n", "next match")),
-                when(!d.search.is_empty(), hint("shift+n", "previous match")),
+                Some(hint("{reload}", "reload")),
+                when(!d.search.is_empty(), hint("{next-match}", "next match")),
+                when(!d.search.is_empty(), hint("{previous-match}", "previous match")),
             ];
             (name(d.subject.kind), all.into_iter().flatten().collect())
         }
         Some(Page::Logs(l)) => (
             "logs".into(),
             vec![
-                hint("s", if l.follow { "pause" } else { "follow" }),
-                hint("w", if l.wrap { "don't wrap" } else { "wrap lines" }),
-                hint("t", if l.timestamps { "hide times" } else { "show times" }),
-                hint("p", if l.target.previous { "current run" } else { "previous run" }),
+                hint("{log-follow}", if l.follow { "pause" } else { "follow" }),
+                hint("{log-wrap}", if l.wrap { "don't wrap" } else { "wrap lines" }),
+                hint("{log-times}", if l.timestamps { "hide times" } else { "show times" }),
+                hint("{log-previous}", if l.target.previous { "current run" } else { "previous run" }),
             ],
         ),
+        Some(Page::Shell(s)) => {
+            let scroll = if s.scrolled() > 0 { "scroll (looking back)" } else { "scroll" };
+            ("shell".into(), vec![hint("{leave-shell}", "leave"), hint("shift+pgup", scroll), hint("drag", "copy")])
+        }
         Some(Page::Review(r)) => {
             let hints = match r.check {
                 Check::Passed => {
@@ -138,9 +145,9 @@ fn first(app: &App) -> (String, Vec<Hint>) {
             ("edit".into(), hints)
         }
         Some(Page::Services(m)) if m.workload().is_some() => {
-            let all = [Some(hint("enter", "open")), Some(hint("d", "describe")), Some(hint("y", "YAML"))];
-            let more = [when(write, hint("e", "edit")), when(write, hint("shift+f", "forward port"))];
-            let related = [Some(hint("shift+j", "related"))];
+            let all = [Some(hint("enter", "open")), Some(hint("{describe}", "describe")), Some(hint("{yaml}", "YAML"))];
+            let more = [when(write, hint("{edit}", "edit")), when(write, hint("{port-forward}", "forward port"))];
+            let related = [Some(hint("{related}", "related"))];
             ("workload".into(), all.into_iter().chain(more).chain(related).flatten().collect())
         }
         Some(_) => match app.current_row() {
@@ -162,8 +169,15 @@ fn object(kind: Kind, write: bool, table: bool) -> Vec<Hint> {
         Contexts => "connect",
         Namespaces => "its pods",
         Relations => "go to it",
-        Forwards => return vec![hint("ctrl+d", "stop")],
+        Forwards => return vec![hint("{delete}", "stop")],
         Custom(i) if i.plural == "customresourcedefinitions" => "its objects",
+        Keys => {
+            return vec![
+                hint("enter", "change"),
+                hint("{edit}", "edit the config file"),
+                hint("{delete}", "back to default"),
+            ];
+        }
         _ => "describe",
     };
     if kind == Contexts {
@@ -175,17 +189,17 @@ fn object(kind: Kind, write: bool, table: bool) -> Vec<Hint> {
     let inside = matches!(kind, Pods | Containers);
     let all = [
         Some(hint("enter", enter)),
-        when(runs, hint("l", "logs")),
-        when(enter != "describe", hint("d", "describe")),
-        Some(hint("y", "YAML")),
-        when(write, hint("e", "edit")),
-        when(write && inside, hint("s", "shell")),
-        when(write && table && matches!(kind, Deployments | StatefulSets | ReplicaSets), hint("s", "scale")),
-        when(write && table && workload, hint("r", "restart")),
-        when(write && (runs || inside), hint("shift+f", "forward port")),
-        when(kind != Relations, hint("shift+j", "related")),
-        when(inside, hint("p", "previous logs")),
-        when(write && table && !matches!(kind, Containers | Relations), hint("ctrl+d", "delete")),
+        when(runs, hint("{logs}", "logs")),
+        when(enter != "describe", hint("{describe}", "describe")),
+        Some(hint("{yaml}", "YAML")),
+        when(write, hint("{edit}", "edit")),
+        when(write && (inside || kind == Nodes), hint("{shell}", "shell")),
+        when(write && table && matches!(kind, Deployments | StatefulSets | ReplicaSets), hint("{scale}", "scale")),
+        when(write && table && workload, hint("{restart}", "restart")),
+        when(write && (runs || inside), hint("{port-forward}", "forward port")),
+        when(kind != Relations, hint("{related}", "related")),
+        when(inside, hint("{previous-logs}", "previous logs")),
+        when(write && table && !matches!(kind, Containers | Relations), hint("{delete}", "delete")),
     ];
     all.into_iter().flatten().collect()
 }
@@ -196,6 +210,7 @@ fn name(kind: Kind) -> String {
         Kind::Containers => "container".into(),
         Kind::Contexts => "context".into(),
         Kind::Forwards => "forward".into(),
+        Kind::Keys => "key".into(),
         Kind::Relations => "related".into(),
         kind => kind.info().api_kind.to_lowercase(),
     };
@@ -204,10 +219,10 @@ fn name(kind: Kind) -> String {
 
 /// Moving around, and what the page shows.
 fn second(app: &App) -> Vec<Hint> {
-    if !matches!(app.mode, Mode::Normal) || matches!(app.pages.last(), Some(Page::Review(_))) {
+    if !matches!(app.mode, Mode::Normal) || matches!(app.pages.last(), Some(Page::Review(_) | Page::Shell(_))) {
         return vec![];
     }
-    let mut all = vec![hint(":", "go to…")];
+    let mut all = vec![hint("{command}", "go to…")];
     let filter = match app.pages.last() {
         Some(Page::Table(v)) => &v.filter,
         Some(Page::Logs(l)) => &l.filter,
@@ -215,7 +230,7 @@ fn second(app: &App) -> Vec<Hint> {
         Some(Page::Services(m)) => &m.filter,
         _ => "",
     };
-    all.push(hint("/", if matches!(app.pages.last(), Some(Page::Doc(_))) { "search" } else { "filter" }));
+    all.push(hint("{filter}", if matches!(app.pages.last(), Some(Page::Doc(_))) { "search" } else { "filter" }));
     if !filter.is_empty() {
         all.push(hint("esc", "clear filter"));
     } else if app.pages.len() > 1 {
@@ -225,42 +240,46 @@ fn second(app: &App) -> Vec<Hint> {
         Some(Page::Cluster(m)) => {
             let sorts = m.list;
             let on = |by| m.measure == by && (!sorts || m.worst_first);
-            for (key, label, by) in
-                [("c", "CPU", Measure::Cpu), ("m", "memory", Measure::Memory), ("p", "pods", Measure::Pods)]
-            {
+            for (key, label, by) in [
+                ("{nodes-by-cpu}", "CPU", Measure::Cpu),
+                ("{nodes-by-memory}", "memory", Measure::Memory),
+                ("{nodes-by-pods}", "pods", Measure::Pods),
+            ] {
                 all.push(Hint { key, label, on: on(by) });
             }
             if m.live && m.measure != Measure::Pods {
-                all.push(hint("r", if m.requested() { "by used" } else { "by requested" }));
+                all.push(hint("{nodes-requested}", if m.requested() { "by used" } else { "by requested" }));
             }
             let label = match (m.worst_first, sorts) {
                 (true, _) => "sort by name",
                 (false, true) => "fullest first",
                 (false, false) => "worst first",
             };
-            all.push(hint("w", label));
+            all.push(hint("{nodes-fullest}", label));
         }
         Some(Page::Services(m)) => {
             all.push(hint("← →", "ingress, service, workload"));
             if m.ns.is_some() {
-                all.push(hint("0", "all namespaces"));
+                all.push(hint("{all-namespaces}", "all namespaces"));
             }
         }
         Some(Page::Table(v)) => {
             let info = v.scope.kind.info();
             if info.namespaced && v.scope.ns.is_some() && v.from.is_none() {
-                all.push(hint("0", "all namespaces"));
+                all.push(hint("{all-namespaces}", "all namespaces"));
             }
-            all.push(hint("< >", "sort"));
+            all.push(hint("{sort-previous} {sort-next}", "sort"));
             if info.columns.iter().any(|c| c.starts_with('+')) {
-                all.push(hint("ctrl+w", if v.wide { "fewer columns" } else { "more columns" }));
+                all.push(hint("{more-columns}", if v.wide { "fewer columns" } else { "more columns" }));
             }
         }
         _ => {}
     }
-    all.push(hint("?", "all keys"));
+    all.push(hint(HELP_KEY, "all keys"));
     all
 }
+
+const HELP_KEY: &str = "{help}";
 
 type Section = (&'static str, &'static [(&'static str, &'static str)]);
 
@@ -273,33 +292,40 @@ const HELP: [&[Section]; 2] = [
                 (":pods :svc", "any resource"),
                 (":pods shop", "in one namespace"),
                 (":ctx :ns", "contexts, namespaces"),
-                (":map", "cluster map"),
+                (":map :svcmap", "cluster and service map"),
                 (":usage", "node usage"),
-                (":svcmap", "service map"),
-                (":pf  f", "port-forwards"),
-                ("0", "all namespaces"),
+                (":pf  {port-forwards}", "port-forwards"),
+                (":keys", "change these keys"),
+                ("{all-namespaces}", "all namespaces"),
                 ("enter", "go deeper"),
                 ("esc", "clear filter, go back"),
                 (":q ctrl+c", "quit"),
             ],
         ),
         (
-            "Move",
-            &[("↑ ↓  j k", "one line"), ("ctrl+f/b", "one screen"), ("g shift+g", "top, bottom"), ("ctrl+r", "reload")],
+            "Move and copy",
+            &[
+                ("↑ ↓  {down} {up}", "one line"),
+                ("{page-down}/{page-up}", "one screen"),
+                ("{top} {bottom}", "top, bottom"),
+                ("{reload}", "reload"),
+                ("drag", "copy what you select"),
+                ("double-click", "copy a word"),
+            ],
         ),
     ],
     &[
         (
             "Selected object",
             &[
-                ("l  p", "logs, previous logs"),
-                ("d  y", "describe, YAML"),
-                ("e", "edit, diff before saving"),
-                ("s", "scale, or open a shell"),
-                ("r", "restart"),
-                ("shift+f", "forward a port"),
-                ("shift+j", "everything related"),
-                ("ctrl+d", "delete"),
+                ("{logs}  {previous-logs}", "logs, previous logs"),
+                ("{describe}  {yaml}", "describe, YAML"),
+                ("{edit}", "edit, diff before saving"),
+                ("{shell}", "shell in a pod or node"),
+                ("{scale}  {restart}", "scale, restart a workload"),
+                ("{port-forward}", "forward a port"),
+                ("{related}", "everything related"),
+                ("{delete}", "delete"),
             ],
         ),
         (
@@ -307,29 +333,33 @@ const HELP: [&[Section]; 2] = [
             &[
                 ("/web !test", "with web, without test"),
                 ("/-l app=web", "by label"),
-                ("shift+n/a/p", "name, age, namespace"),
-                ("shift+s/r/t", "status, ready, restarts"),
-                ("shift+c/m/o", "CPU, memory, node"),
-                ("<  >", "previous, next column"),
-                ("ctrl+w", "more columns"),
+                ("{sort-name} {sort-age}", "sort by name, age"),
+                ("{sort-status} {sort-ready}", "status, ready"),
+                ("{sort-cpu} {sort-memory}", "CPU, memory"),
+                ("{sort-restarts} {sort-node}", "restarts, node"),
+                ("{sort-previous}  {sort-next}", "previous, next column"),
+                ("{more-columns}", "more columns"),
             ],
         ),
     ],
 ];
 
-pub fn help() -> Vec<Line<'static>> {
-    const KEY: usize = 13;
+pub fn help(keys: &Keymap) -> Vec<Line<'static>> {
+    const KEY: usize = 14;
     const TEXT: usize = 25;
     let column = |sections: &'static [Section]| -> Vec<[Span<'static>; 2]> {
         let mut rows = vec![];
-        for (title, keys) in sections {
+        for (title, entries) in sections {
             if !rows.is_empty() {
                 rows.push(["".into(), " ".repeat(KEY + TEXT).into()]);
             }
             rows.push([format!(" {title:<w$}", w = KEY + TEXT - 1).bold(), "".into()]);
-            rows.extend(
-                keys.iter().map(|(k, d)| [format!(" {k:<w$}", w = KEY - 1).fg(WATER), format!("{d:<TEXT$}").into()]),
-            );
+            rows.extend(entries.iter().filter_map(|(k, d)| {
+                let k = short(&keys.text(k)?);
+                // Long keys of your own take the space from the text.
+                let text = TEXT.saturating_sub((k.chars().count() + 2).saturating_sub(KEY));
+                Some([format!(" {k:<w$} ", w = KEY - 2).fg(WATER), format!("{:<text$}", clip(d, text)).into()])
+            }));
         }
         rows
     };
@@ -345,26 +375,47 @@ pub fn help() -> Vec<Line<'static>> {
         .collect()
 }
 
+/// `ctrl+f/ctrl+b` reads better as `ctrl+f/b`, and `shift+n shift+a` as `shift+n/a`.
+fn short(keys: &str) -> String {
+    for prefix in ["shift+", "ctrl+"] {
+        if let Some((a, b)) = keys.split_once([' ', '/'])
+            && let (Some(a), Some(b)) = (a.strip_prefix(prefix), b.strip_prefix(prefix))
+        {
+            return format!("{prefix}{a}/{b}");
+        }
+    }
+    keys.into()
+}
+
+fn clip(text: &str, max: usize) -> &str {
+    text.char_indices().nth(max).map_or(text, |(i, _)| &text[..i])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn help_fits_a_small_terminal() {
-        let lines = help();
+        let lines = help(&Keymap::default());
         assert!(lines.len() <= 22, "{}", lines.len());
         for l in &lines {
-            assert!(l.width() <= 78, "{l}");
+            assert_eq!(l.width(), 78, "{l}");
         }
-        for (key, text) in HELP.iter().flat_map(|c| c.iter()).flat_map(|(_, keys)| keys.iter()) {
-            assert!(key.chars().count() <= 11 && text.len() <= 25, "{key} {text}");
-        }
+        let text = lines.iter().map(Line::to_string).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("ctrl+f/b") && text.contains("shift+n/a"), "{text}");
+        // Every name in braces must exist.
+        assert!(!text.contains('{'), "{text}");
+        assert_eq!(lines.len(), 1 + HELP[0].iter().map(|(_, e)| e.len() + 1).sum::<usize>());
     }
 
     #[test]
     fn the_last_hint_always_stays() {
-        let all = || vec![hint("enter", "pods"), hint("d", "describe"), hint("?", "all keys")];
-        assert_eq!(line("pod", 4, all(), 80).to_string(), " pod  enter  pods   d  describe   ?  all keys  ");
-        assert_eq!(line("pod", 4, all(), 20).to_string(), " pod  ?  all keys  ");
+        let all = || vec![hint("enter", "pods"), hint("d", "describe"), hint(HELP_KEY, "all keys")];
+        assert_eq!(
+            line("pod", 4, all(), 80, &Keymap::default()).to_string(),
+            " pod  enter  pods   d  describe   ?  all keys  "
+        );
+        assert_eq!(line("pod", 4, all(), 20, &Keymap::default()).to_string(), " pod  ?  all keys  ");
     }
 }

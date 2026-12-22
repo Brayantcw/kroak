@@ -6,6 +6,7 @@ pub mod forward;
 pub mod kinds;
 pub mod logs;
 pub mod relations;
+pub mod shell;
 pub mod usage;
 pub mod watch;
 

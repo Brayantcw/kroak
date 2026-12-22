@@ -89,9 +89,15 @@ Press `e` to edit in your own `$EDITOR`. You see a diff, and the API server vali
 
 <p align="center"><img src="assets/edit.png" alt="A diff that the server has validated, waiting for confirmation" width="820"></p>
 
+### Open shells without leaving
+
+Press `s` for a shell in a pod or container, or on a node. It opens inside kroak, with colours, `vim` and `top` working as usual, and you are back where you were when it ends.
+
+<p align="center"><img src="assets/shell.gif" alt="Opening a shell on a node, looking around, and returning to the list of nodes" width="900"></p>
+
 ### Show which keys work
 
-The two rows at the bottom list the keys you can use right now: what you can do with the selected object, and how to change the view. With `--read-only`, keys that change something disappear. Press `?` for all of them.
+The two rows at the bottom list the keys you can use right now: what you can do with the selected object, and how to change the view. With `--read-only`, keys that change something disappear. Change any of them with `:keys`.
 
 ### Tell you what went wrong
 
@@ -99,7 +105,7 @@ Every status has a symbol as well as a colour, so it reads without colour too. W
 
 <p align="center"><img src="assets/unreachable.png" alt="A crashed frog explaining that the cluster can't be reached" width="820"></p>
 
-**Also included:** describe with recent events, custom resources, scale, restart, delete, shell into a pod, contexts and namespaces, server-side label filters, CPU and memory for nodes, pods and containers.
+**Also included:** describe with recent events, custom resources, scale, restart, delete, contexts and namespaces, server-side label filters, CPU and memory for nodes, pods and containers.
 
 CPU and memory in use need [metrics-server](https://github.com/kubernetes-sigs/metrics-server). Without it, `:map` and `:usage` show what pods request.
 
@@ -123,31 +129,103 @@ Or build it with Rust 1.95 or newer:
 cargo install --locked --git https://github.com/Brayantcw/kroak
 ```
 
-## Use
+## Usage
+
+Start it from your terminal:
 
 ```sh
 kroak                      # pods in your current context and namespace
 kroak deploy -n shop       # another resource and namespace
+kroak usage                # straight to a view: usage, map or svcmap
 kroak -A --read-only       # every namespace, with all changes disabled
 kroak --context staging    # another context; your kubeconfig is never modified
 ```
 
-| Key | Action |
+The two rows at the bottom always show the keys that work where you are, and `?` shows all of them.
+
+### Go somewhere
+
+Type `:` and a name. `Tab` completes it.
+
+| To see | Type |
 |---|---|
-| `:pods` `:svc shop` `:ctx` | Open a resource, optionally in a namespace |
-| `:map` `:svcmap` `:usage` | Cluster map, service map, node usage |
-| `/text !not` | Filter: all words must match, `!` excludes |
-| `/-l app=web` | Filter by label on the server |
-| `Enter` / `Esc` | Go deeper / go back |
-| `Shift-J` | Everything related to this object |
-| `l` / `p` | Logs / logs of the previous run |
-| `d` / `y` / `e` | Describe / YAML / edit |
-| `s` | Scale a workload, or open a shell in a pod (needs `kubectl`) |
-| `Shift-F` / `:pf` | Port-forward / list port-forwards (`Ctrl-d` stops one) |
-| `r` / `Ctrl-d` | Restart / delete, after you confirm |
-| `Shift-C` / `Shift-M` | Sort by CPU / memory |
-| `0` | All namespaces |
-| `?` | All keys |
+| Pods, services, deployments, nodes… | `:pods` `:svc` `:deploy` `:no` |
+| The same in another namespace, or in all | `:pods shop` `:pods all` |
+| Custom resources | `:` and their name, like `:certificates` |
+| Another cluster or namespace | `:ctx` `:ns` |
+| Which nodes are full | `:usage` |
+| The whole cluster at a glance | `:map` |
+| How traffic reaches your pods, and where it breaks | `:svcmap` |
+| Your port-forwards | `:pf` |
+| Your keys | `:keys` |
+
+### Look into something
+
+Select it with the arrows or a click, then press:
+
+| To | Press |
+|---|---|
+| Open it: service → pods → containers → logs | `Enter`, and `Esc` to go back |
+| Read its logs, or those of the previous run | `l` / `p` |
+| See its details and recent events | `d` |
+| See its YAML | `y` |
+| See everything connected to it | `Shift-J` |
+
+### Do something
+
+| To | Press |
+|---|---|
+| Edit it, with a diff before saving | `e` |
+| Open a shell in a pod or container | `s` |
+| Open a root shell on a node | `s` on a node |
+| Reach it from your computer | `Shift-F` |
+| Scale / restart a workload | `s` / `r` |
+| Delete it | `Ctrl-D` |
+
+### Find something
+
+| To | Type |
+|---|---|
+| Show only what matches | `/web` |
+| Leave something out | `/web !test` |
+| Show only what isn't running | `:pods all`, then `/!running` |
+| Filter by label | `/-l app=web` |
+| Put the biggest users of CPU or memory first | `Shift-C` / `Shift-M` |
+
+### Work in a shell
+
+Shells open inside kroak and don't need `kubectl`. `exit` or `Ctrl-Q` closes one, and closing it also ends what was running in it. Scroll back with the mouse wheel or `Shift-PgUp`.
+
+A shell on a node starts a small privileged pod there, enters the host, and deletes the pod when you leave. kroak asks first. You need permission to create privileged pods, and the node needs a shell of its own, which Bottlerocket and Talos don't have.
+
+### Copy text
+
+Drag over any text to copy it, or double-click a word. The screen holds still while you select. Over SSH the text goes through your terminal, which may need to allow it (in iTerm2: *Settings → General → Selection → Applications in terminal may access clipboard*).
+
+To select the way your terminal does, hold `Shift` while dragging (`Option` in iTerm2, `Fn` in macOS Terminal), or set `copy-on-select: false`.
+
+### Choose your own keys
+
+Open `:keys`, select an action, press `Enter`, and press the new key. `Ctrl-D` goes back to the default.
+
+They are kept in `~/.config/kroak/config.yaml`, which you can also edit yourself. Press `e` in `:keys` to open it:
+
+```yaml
+keys:
+  shell: x
+  delete: ctrl+x
+  down: [j, ctrl+n]      # more than one
+  restart: []            # none
+
+copy-on-select: true
+
+# The temporary pod for shells on nodes
+node-shell:
+  image: busybox:1.37
+  namespace: default
+```
+
+If a key is already taken or misspelled, kroak says so and keeps the default. `Enter`, `Esc`, the arrows and `Ctrl-C` can't be changed.
 
 ## How it stays quick
 
@@ -160,6 +238,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 ## Safety
 
 - `--read-only` disables everything that changes the cluster, including shells and port-forwards.
+- A shell on a node asks first, since you are root there. Its pod is deleted when you leave, and ends by itself after 8 hours if kroak is killed before it can do that.
 - Port-forwards accept connections from your own computer only.
 - Deleting asks first, and names the context. Namespaces and custom resource definitions need their name typed out.
 - Secret values stay hidden in the YAML view until you press `x`. Editing a secret does show its encoded values.
@@ -171,7 +250,8 @@ kroak --context staging    # another context; your kubeconfig is never modified
 - [x] Logs, describe, edit, scale, restart, delete, relations, custom resources, shell
 - [x] Cluster map, service map, CPU and memory
 - [x] Port-forward, node usage
-- [ ] Themes, key configuration
+- [x] Shells inside kroak, shells on nodes, copy on select, your own keys (on `main`, not in a release yet)
+- [ ] Themes
 - [ ] Traces
 
 ## Develop
