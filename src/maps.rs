@@ -14,16 +14,19 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Map {
     Cluster,
+    /// The same data as a list, one node per line.
+    Usage,
     Services,
 }
 
 impl Map {
-    pub const NAMES: [&str; 2] = ["map", "svcmap"];
+    pub const NAMES: [&str; 3] = ["map", "svcmap", "usage"];
 
     pub fn parse(name: &str) -> Option<Map> {
         match name {
             "map" | "clustermap" => Some(Map::Cluster),
             "svcmap" | "servicemap" => Some(Map::Services),
+            "usage" | "top" | "nodeviewer" => Some(Map::Usage),
             _ => None,
         }
     }
@@ -132,6 +135,10 @@ impl Tile {
 }
 
 pub struct ClusterMap {
+    pub list: bool,
+    /// How many nodes there are of each instance type and capacity type.
+    pub types: Vec<(Arc<str>, usize)>,
+    pub capacity: Vec<(Arc<str>, usize)>,
     pub tiles: Vec<Tile>,
     /// Everything in the cluster, whatever the filter.
     pub total: Totals,
@@ -154,8 +161,11 @@ pub struct ClusterMap {
 }
 
 impl ClusterMap {
-    pub fn new() -> Self {
+    pub fn new(list: bool) -> Self {
         ClusterMap {
+            list,
+            types: vec![],
+            capacity: vec![],
             tiles: vec![],
             total: Totals::default(),
             nodes: 0,
@@ -168,7 +178,8 @@ impl ClusterMap {
             offset: 0,
             columns: 1,
             live: false,
-            show_requested: false,
+            // What decides whether a node can be removed is what its pods request.
+            show_requested: list,
             selected: None,
             built: Built::default(),
         }
@@ -248,6 +259,8 @@ impl ClusterMap {
         }
         self.live = by_name.values().any(|t| t.cpu.used.is_some());
         self.nodes = rows.len();
+        self.types = count(rows.iter().map(|r| text(r, Kind::Nodes.column("TYPE"))));
+        self.capacity = count(rows.iter().map(|r| text(r, Kind::Nodes.column("CAPACITY"))));
         self.not_ready = rows.iter().filter(|r| r.health == Health::Bad).count();
 
         let filter = Filter::parse(&self.filter);
@@ -265,6 +278,15 @@ impl ClusterMap {
         }
         self.cursor = self.cursor.min(self.tiles.len().saturating_sub(1));
     }
+}
+
+/// How often each text occurs, most often first. Empty ones don't count.
+fn count<'a>(texts: impl Iterator<Item = &'a Arc<str>>) -> Vec<(Arc<str>, usize)> {
+    let mut n: HashMap<&Arc<str>, usize> = HashMap::new();
+    texts.filter(|t| !t.is_empty()).for_each(|t| *n.entry(t).or_default() += 1);
+    let mut all: Vec<_> = n.into_iter().map(|(t, n)| (t.clone(), n)).collect();
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all
 }
 
 // ---- Service map ----

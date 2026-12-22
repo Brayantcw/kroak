@@ -7,6 +7,7 @@ use crate::{
         client::{self, Connection},
         describe,
         discover::discover,
+        forward::{self, Forward, Offer},
         kinds::Kind,
         logs::{self, LogEvent, Target},
         relations, usage,
@@ -38,6 +39,7 @@ pub enum Msg {
     Discovered(u64, Result<Vec<Kind>, String>),
     Doc(u64, Result<DocContent, String>),
     Acted(Result<String, String>),
+    Offered(u64, Result<Offer, String>),
     EditReady(u64, Result<Edit, String>),
     /// The server's dry run of an edit.
     Checked(u64, Result<String, String>),
@@ -188,7 +190,7 @@ pub struct DocView {
     pub search: String,
     pub reveal: bool,
     object: Option<Value>,
-    managed_fields: bool,
+    pub managed_fields: bool,
     id: u64,
 }
 
@@ -263,6 +265,8 @@ pub enum Mode {
         typed: Option<String>,
     },
     Scale(Subject, String),
+    /// Choosing ports, as `local:remote`. The number is the offered port last picked.
+    Forward(Offer, usize, String),
 }
 
 /// Something that needs the terminal to itself.
@@ -289,6 +293,8 @@ pub struct App {
     pub mode: Mode,
     pub flash: Option<(String, Health, Instant)>,
     pub suspend: Option<Suspend>,
+    /// They stay until stopped, whatever is on screen.
+    pub forwards: Vec<Forward>,
     /// Body height from the last draw, used for paging.
     pub height: usize,
     pub quit: bool,
@@ -326,6 +332,7 @@ impl App {
             mode: Mode::Normal,
             flash: None,
             suspend: None,
+            forwards: vec![],
             height: 1,
             quit: false,
             next_id: 0,
@@ -409,9 +416,10 @@ impl App {
     pub fn open_map(&mut self, map: Map) {
         self.close_logs();
         match (map, self.pages.last()) {
-            (Map::Cluster, Some(Page::Cluster(_))) => {}
+            (Map::Cluster, Some(Page::Cluster(m))) if !m.list => {}
+            (Map::Usage, Some(Page::Cluster(m))) if m.list => {}
             (Map::Services, Some(Page::Services(m))) if m.ns == self.ns => {}
-            (Map::Cluster, _) => self.push(Page::Cluster(ClusterMap::new())),
+            (Map::Cluster | Map::Usage, _) => self.push(Page::Cluster(ClusterMap::new(map == Map::Usage))),
             (Map::Services, _) => self.push(Page::Services(ServiceMap::new(self.ns.clone()))),
         }
         self.ensure_watch();
@@ -461,8 +469,8 @@ impl App {
         }
         let id = self.id();
         let mut table = Table::default();
-        let tasks = if scope.kind == Kind::Contexts {
-            table.apply(self.context_rows());
+        let tasks = if scope.kind.is_local() {
+            table.apply(if scope.kind == Kind::Forwards { self.forward_rows() } else { self.context_rows() });
             vec![]
         } else {
             let Link::Up(client, _) = &self.link else { return };
@@ -506,6 +514,40 @@ impl App {
         rows.chain([Op::Synced]).collect()
     }
 
+    fn forward_rows(&self) -> Vec<Op> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rows = self.forwards.iter().map(|f| {
+            let error = f.stats.error.lock().unwrap().clone();
+            let (open, total) = (f.stats.open.load(Relaxed), f.stats.total.load(Relaxed));
+            let port = if f.remote.name.is_empty() { String::new() } else { format!(" {}", f.remote.name) };
+            Op::Put(Row {
+                // Never shown. Tells forwards to the same thing apart, and keeps them in order.
+                ns: format!("{:08}", f.id).into(),
+                name: f.title.as_str().into(),
+                created: 0,
+                health: if error.is_some() { Health::Bad } else { Health::Good },
+                cells: Box::new([
+                    Cell::Text(error.as_deref().unwrap_or("Listening").into()),
+                    Cell::Text(format!("localhost:{}", f.local).into()),
+                    Cell::Text(format!("{}{port}", f.remote.number).into()),
+                    Cell::Num(open as i64),
+                    Cell::Num(total as i64),
+                    Cell::Text(f.context.as_str().into()),
+                ]),
+                target: None,
+                labels: None,
+            })
+        });
+        [Op::Begin].into_iter().chain(rows).chain([Op::Synced]).collect()
+    }
+
+    fn refresh_forwards(&mut self) {
+        let rows = self.forward_rows();
+        if let Some(w) = self.watches.get_mut(&Scope::new(Kind::Forwards, None)) {
+            w.table.apply(rows);
+        }
+    }
+
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Connected(id, result) if id == self.link_id => match result {
@@ -538,6 +580,16 @@ impl App {
                 d.render();
             }
             Msg::Acted(result) => self.report(result),
+            Msg::Offered(id, result) if id == self.link_id => match result {
+                // Don't take the keyboard from someone who went on typing.
+                Ok(o) if matches!(self.mode, Mode::Normal) => {
+                    let text = o.ports.first().map_or(String::new(), suggestion);
+                    self.mode = Mode::Forward(o, 0, text);
+                }
+                Ok(_) => {}
+                Err(e) => self.report(Err(e)),
+            },
+            Msg::Offered(..) => {}
             Msg::EditReady(id, result) if id == self.link_id => match result {
                 Ok(edit) => self.suspend = Some(Suspend::Edit(edit)),
                 Err(e) => self.report(Err(e)),
@@ -601,6 +653,7 @@ impl App {
                 w.last_used = Instant::now();
             }
         }
+        self.refresh_forwards();
         self.watches.retain(|_, w| w.last_used.elapsed() < KEEP_WATCH);
         if self.flash.as_ref().is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(8)) {
             self.flash = None;
@@ -709,6 +762,22 @@ impl App {
                     self.mode = Mode::Scale(subject, text);
                 }
             },
+            Mode::Forward(offer, at, mut text) => match key.code {
+                KeyCode::Esc => self.flash("cancelled"),
+                KeyCode::Enter => self.forward(offer, at, text),
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up if !offer.ports.is_empty() => {
+                    let n = offer.ports.len();
+                    let at = if key.code == KeyCode::Up { at + n - 1 } else { at + 1 } % n;
+                    let text = suggestion(&offer.ports[at]);
+                    self.mode = Mode::Forward(offer, at, text);
+                }
+                code => {
+                    if !matches!(code, KeyCode::Char(c) if !ctrl && !c.is_ascii_digit() && c != ':') {
+                        edit(&mut text, code, ctrl);
+                    }
+                    self.mode = Mode::Forward(offer, at, text);
+                }
+            },
             Mode::Help => {}
             Mode::Normal => self.on_normal_key(key.code, ctrl),
         }
@@ -754,7 +823,7 @@ impl App {
     fn submit_search(&mut self, text: &str) {
         let Some(Page::Table(v)) = self.pages.last() else { return };
         let Some(labels) = text.strip_prefix("-l").map(str::trim).filter(|l| !l.is_empty()) else { return };
-        if matches!(v.scope.kind, Kind::Contexts | Kind::Relations | Kind::Containers) {
+        if matches!(v.scope.kind, Kind::Contexts | Kind::Forwards | Kind::Relations | Kind::Containers) {
             return self.flash("these have no labels");
         }
         let mut scope = v.scope.clone();
@@ -912,6 +981,8 @@ impl App {
             (KeyCode::Char('d'), _) => self.open_doc(true),
             (KeyCode::Char('e'), _) => self.start_edit(),
             (KeyCode::Char('J'), _) => self.open_relations(),
+            (KeyCode::Char('F'), _) => self.ask_forward(),
+            (KeyCode::Char('f'), _) => self.open(Scope::new(Kind::Forwards, None), None),
             (KeyCode::Char('0'), Some(Page::Services(_))) => self.use_namespace("all"),
             (KeyCode::Char('l'), Some(Page::Services(_))) => self.open_logs(false),
             (KeyCode::Left, Some(Page::Services(m))) => m.sideways(false),
@@ -924,6 +995,8 @@ impl App {
                 }
             }
             (KeyCode::Char(c @ ('c' | 'm' | 'p' | 'w')), Some(Page::Cluster(m))) => {
+                // Choosing a number in the list means sorting by it.
+                m.worst_first |= m.list && c != 'w';
                 match c {
                     'c' => m.measure = Measure::Cpu,
                     'm' => m.measure = Measure::Memory,
@@ -967,6 +1040,8 @@ impl App {
             KeyCode::Char('r') => self.ask_restart(),
             KeyCode::Char('s') => self.scale_or_shell(),
             KeyCode::Char('J') => self.open_relations(),
+            KeyCode::Char('F') => self.ask_forward(),
+            KeyCode::Char('f') => self.open(Scope::new(Kind::Forwards, None), None),
             KeyCode::Char('0') => self.use_namespace("all"),
             KeyCode::Char('N') => v.sort_by(SortBy::Name),
             KeyCode::Char('A') => v.sort_by(SortBy::Age),
@@ -1048,7 +1123,12 @@ impl App {
         }
     }
 
-    fn current_row(&self) -> Option<(Kind, Arc<Row>)> {
+    /// The page doesn't need the cluster.
+    pub fn shows_local(&self) -> bool {
+        matches!(self.pages.last(), Some(Page::Table(v)) if v.scope.kind.is_local())
+    }
+
+    pub fn current_row(&self) -> Option<(Kind, Arc<Row>)> {
         match self.pages.last()? {
             Page::Table(v) => Some((v.scope.kind, v.rows.get(v.cursor)?.clone())),
             Page::Cluster(m) => Some((Kind::Nodes, m.tiles.get(m.cursor)?.row.clone())),
@@ -1074,7 +1154,7 @@ impl App {
         }
         let (kind, row) = self.current_row()?;
         match kind {
-            Kind::Contexts => None,
+            Kind::Contexts | Kind::Forwards => None,
             Kind::Relations => {
                 let (kind, link) = self.row_link(&row)?;
                 (!link.name.is_empty()).then_some(Subject { kind, ns: link.ns, name: link.name })
@@ -1116,6 +1196,12 @@ impl App {
         let from = Some(format!("{}/{name}", kind.info().api_kind.to_lowercase()));
         let target = row.target.as_deref().map(String::from);
         match kind {
+            Kind::Forwards => {
+                let at = Kind::Forwards.column("LOCAL").map(|c| &row.cells[c]);
+                if let Some(Cell::Text(at)) = at {
+                    self.flash(format!("open {at} in a browser or another program; ctrl+d stops the forward"));
+                }
+            }
             Kind::Contexts => {
                 self.switch_context(&name);
                 self.open(Scope::new(Kind::Pods, self.ns.clone()), None);
@@ -1292,7 +1378,52 @@ impl App {
         self.spawn(async move { Msg::Acted(perform(client, subject, action).await) });
     }
 
+    /// Looks up the ports of the current object, then asks which to forward.
+    fn ask_forward(&mut self) {
+        let container = match self.current_row() {
+            Some((Kind::Containers, row)) => Some(row.name.to_string()),
+            _ => None,
+        };
+        let Some(subject) = self.subject() else { return self.flash("select a single object first") };
+        use Kind::*;
+        if !matches!(subject.kind, Pods | Services | Deployments | ReplicaSets | StatefulSets | DaemonSets | Jobs) {
+            return self.flash("port-forwards lead to pods, services and workloads");
+        }
+        // Whoever connects could change things behind that port.
+        let Some(client) = self.writer() else { return };
+        let link = self.link_id;
+        self.spawn(async move { Msg::Offered(link, forward::offer(client, subject, container).await) });
+    }
+
+    fn forward(&mut self, offer: Offer, at: usize, text: String) {
+        let Some(client) = self.writer() else { return };
+        let (id, context, tx) = (self.id(), self.context.clone(), self.out.msg.clone());
+        let started = offer.parse(&text).and_then(|ports| Forward::start(client, id, context, &offer, ports, tx));
+        match started {
+            Ok(f) => {
+                self.report(Ok(format!("localhost:{} now leads to {}, port {}", f.local, f.title, f.remote.number)));
+                self.forwards.push(f);
+                self.refresh_forwards();
+            }
+            // Ask again, since usually just the local port is taken.
+            Err(e) => {
+                self.report(Err(e));
+                self.mode = Mode::Forward(offer, at, text);
+            }
+        }
+    }
+
+    fn stop_forward(&mut self) {
+        let Some((_, row)) = self.current_row() else { return };
+        self.forwards.retain(|f| *format!("{:08}", f.id) != *row.ns);
+        self.refresh_forwards();
+        self.flash(format!("stopped the forward to {}", row.name));
+    }
+
     fn ask_delete(&mut self) {
+        if matches!(self.current_row(), Some((Kind::Forwards, _))) {
+            return self.stop_forward();
+        }
         let is_container = self.container_pod().is_some();
         let Some(subject) = self.subject().filter(|_| !is_container) else {
             return self.flash("this can't be deleted");
@@ -1340,6 +1471,10 @@ impl App {
             _ => self.flash("s scales workloads and opens a shell in pods"),
         }
     }
+}
+
+fn suggestion(port: &forward::Port) -> String {
+    format!("{}:{}", forward::suggest(port.number), port.number)
 }
 
 /// The tasks that keep one list current.
@@ -1718,7 +1853,7 @@ mod tests {
     #[tokio::test]
     async fn maps_draw_at_any_size() {
         let mut a = app(Kind::Pods, vec![]);
-        for command in [":map\n", ":svcmap\n"] {
+        for command in [":map\n", ":usage\n", ":svcmap\n"] {
             press(&mut a, command);
             for (w, h) in [(1, 1), (5, 3), (20, 5), (90, 12), (300, 80)] {
                 screen(&mut a, w, h);
@@ -1736,5 +1871,102 @@ mod tests {
                 press(&mut a, "Gkjg");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn usage_lists_nodes_fullest_first() {
+        let mut a = app(Kind::Pods, vec![]);
+        let [nodes, pods] = ClusterMap::scopes();
+        let spot = |op| match op {
+            Op::Put(mut r) => {
+                for (c, v) in [("TYPE", "m5.large"), ("CAPACITY", "spot"), ("ZONE", "eu-west-1a")] {
+                    r.cells[Kind::Nodes.column(c).unwrap()] = Cell::Text(v.into());
+                }
+                r.cells[Kind::Nodes.column("PODS/A").unwrap()] = Cell::Num(110);
+                Op::Put(r)
+            }
+            op => op,
+        };
+        fill(&mut a, nodes, vec![spot(node("n1", Health::Good)), spot(node("n2", Health::Good))]);
+        fill(&mut a, pods, vec![worker("a", "n2", "", "", Health::Good), worker("b", "n2", "", "", Health::Good)]);
+        press(&mut a, ":usage\n");
+        let s = screen(&mut a, 140, 20);
+        for want in ["2 × spot", "2 × m5.large", "requested 1000m (50%)", "2/110", "eu-west-1a", "100%"] {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        assert_eq!(current(&a), "n1");
+        press(&mut a, "cg");
+        assert_eq!(current(&a), "n2");
+        assert!(screen(&mut a, 140, 20).contains("sorted by % of CPU requested"));
+        press(&mut a, "/spot\n:map\n");
+        assert!(screen(&mut a, 140, 20).contains("cluster map"), "the map is a page of its own");
+        press(&mut a, "\x1b");
+        for (w, h) in [(300, 80), (90, 12), (20, 5), (5, 3), (1, 1)] {
+            screen(&mut a, w, h);
+        }
+    }
+
+    #[tokio::test]
+    async fn port_forward_asks_starts_and_stops() {
+        let mut a = app(Kind::Services, vec![]);
+        let offer = || {
+            let json = serde_json::json!({"spec": {"selector": {"app": "web"},
+                "ports": [{"port": 80, "name": "http"}, {"port": 9090, "name": "metrics"}]}});
+            let subject = Subject { kind: Kind::Services, ns: "shop".into(), name: "web".into() };
+            forward::read_offer(subject, &json, None).unwrap()
+        };
+        let link = a.link_id;
+        a.on_msg(Msg::Offered(link, Ok(offer())));
+        assert!(screen(&mut a, 100, 24).contains("› 80 http"));
+        a.on_key(KeyCode::Tab.into());
+        assert!(matches!(&a.mode, Mode::Forward(_, 1, t) if t.ends_with(":9090")));
+        // A bad port keeps the question open; letters are ignored.
+        ctrl(&mut a, 'u');
+        press(&mut a, "x:81\n");
+        assert!(matches!(&a.mode, Mode::Forward(_, _, t) if t == ":81") && a.forwards.is_empty());
+        ctrl(&mut a, 'u');
+        press(&mut a, ":80\n");
+        assert!(matches!(a.mode, Mode::Normal) && a.forwards.len() == 1);
+        press(&mut a, "f");
+        let s = screen(&mut a, 120, 10);
+        assert!(s.contains("1 port-forward") && s.contains(&format!("localhost:{}", a.forwards[0].local)), "{s}");
+        ctrl(&mut a, 'd');
+        a.prepare();
+        assert!(a.forwards.is_empty() && screen(&mut a, 120, 10).contains("Nothing here"));
+        // Not in read-only mode: whoever connects could change things.
+        a.read_only = true;
+        a.on_msg(Msg::Offered(link, Ok(offer())));
+        press(&mut a, "\n");
+        assert!(a.forwards.is_empty());
+    }
+
+    #[tokio::test]
+    async fn footer_shows_only_what_works() {
+        let mut a = app(Kind::Pods, vec![pod("n", "web"), Op::Synced]);
+        let s = screen(&mut a, 170, 20);
+        for want in
+            ["pod ", " enter  containers", " s  shell", " shift+f  forward port", " ctrl+d  delete", " ?  all keys"]
+        {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        assert!(!s.contains(" esc "), "there is nowhere to go back to\n{s}");
+        press(&mut a, "/web\n");
+        assert!(screen(&mut a, 170, 20).contains(" esc  clear filter"));
+        a.read_only = true;
+        let s = screen(&mut a, 170, 20);
+        for gone in [" e  edit", " shell", " delete", " forward port"] {
+            assert!(!s.contains(gone), "{gone}\n{s}");
+        }
+        // Messages leave the keys in place, and a short terminal gets one row.
+        a.flash("hello");
+        let s = screen(&mut a, 100, 20);
+        assert!(s.contains(" enter  containers") && s.contains("hello"), "{s}");
+        a.flash = None;
+        assert!(!screen(&mut a, 100, 12).contains("all keys"));
+        press(&mut a, "/");
+        assert!(screen(&mut a, 100, 20).contains("by label"));
+        press(&mut a, "\n:map\n/");
+        let s = screen(&mut a, 100, 20);
+        assert!(s.contains("leave out") && !s.contains("by label"), "{s}");
     }
 }

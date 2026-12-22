@@ -46,7 +46,12 @@ pub fn write_cpu(out: &mut String, milli: u32) {
 }
 
 pub fn write_mem(out: &mut String, mib: u32) {
-    let _ = if mib < 10_240 { write!(out, "{mib}Mi") } else { write!(out, "{:.1}Gi", mib as f64 / 1024.0) };
+    let gib = mib as f64 / 1024.0;
+    let _ = match mib {
+        0..10_240 => write!(out, "{mib}Mi"),
+        10_240..10_485_760 => write!(out, "{gib:.1}Gi"),
+        _ => write!(out, "{:.1}Ti", gib / 1024.0),
+    };
 }
 
 impl Cell {

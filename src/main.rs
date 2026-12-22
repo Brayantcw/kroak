@@ -37,7 +37,7 @@ struct Args {
     /// Print the version
     #[arg(short = 'V', long)]
     version: bool,
-    /// Resource to open first, or a map: map, svcmap
+    /// Resource to open first, or a map: map, svcmap, usage
     #[arg(default_value = "pods")]
     resource: String,
     /// Kubeconfig context (default: the current one)

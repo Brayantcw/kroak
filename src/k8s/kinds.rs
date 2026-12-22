@@ -35,6 +35,8 @@ pub enum Kind {
     Hpas,
     ServiceAccounts,
     Events,
+    /// Port-forwards of this session.
+    Forwards,
     /// The containers of one pod.
     Containers,
     /// What an object is connected to.
@@ -72,7 +74,7 @@ const fn info(
 
 impl Kind {
     /// Built-in kinds that can be opened by name.
-    pub const ALL: [Kind; 19] = {
+    pub const ALL: [Kind; 20] = {
         use Kind::*;
         [
             Contexts,
@@ -94,6 +96,7 @@ impl Kind {
             Hpas,
             ServiceAccounts,
             Events,
+            Forwards,
         ]
     };
 
@@ -103,6 +106,10 @@ impl Kind {
         match self {
             Kind::Custom(info) => info,
             Kind::Relations => i!("relations", &[], "", "", "", false, &["RELATION", "KIND", "NAMESPACE"]),
+            Kind::Forwards => {
+                const COLUMNS: &[&str] = &["STATUS", "LOCAL", "PORT", "OPEN", "TOTAL", "CONTEXT"];
+                i!("portforwards", &["pf", "portforward", "forwards"], "", "", "", false, COLUMNS)
+            }
             Kind::Containers => {
                 const COLUMNS: &[&str] = &["ROLE", "READY", "STATE", "RESTARTS", "CPU", "MEM", "PORTS", "IMAGE"];
                 i!("containers", &[], "", "v1", "Pod", true, COLUMNS)
@@ -128,6 +135,10 @@ impl Kind {
                     "%MEM",
                     "+CPU/A",
                     "+MEM/A",
+                    "+TYPE",
+                    "+CAPACITY",
+                    "+ZONE",
+                    "+PODS/A",
                     "+KERNEL"
                 ]
             ),
@@ -231,6 +242,11 @@ impl Kind {
         }
     }
 
+    /// Lists something of our own, not of the cluster.
+    pub fn is_local(self) -> bool {
+        matches!(self, Kind::Contexts | Kind::Forwards)
+    }
+
     /// Where a column is in a row's cells.
     pub fn column(self, name: &str) -> Option<usize> {
         self.info().columns.iter().position(|c| c.trim_start_matches('+') == name)
@@ -243,7 +259,8 @@ impl Kind {
 
     /// The built-in kind for an API group and kind, as written in references.
     pub fn from_api(group: &str, api_kind: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|k| k.info().api_kind == api_kind && k.info().group == group && *k != Kind::Contexts)
+        let mut all = Kind::ALL.into_iter().filter(|k| !k.is_local());
+        all.find(|k| k.info().api_kind == api_kind && k.info().group == group)
     }
 
     /// `a=b,c=d` from a plain label map; `None` if it is empty.
@@ -275,7 +292,7 @@ impl Kind {
 
     pub async fn watch(self, w: Watcher) {
         match self {
-            Kind::Contexts => {}
+            Kind::Contexts | Kind::Forwards => {}
             Kind::Relations => super::relations::run(w).await,
             Kind::Containers => w.run_many(containers).await,
             Kind::Custom(_) => w.run(metadata_only).await,
@@ -404,7 +421,7 @@ part! {
     NodeSpec { unschedulable: bool, taints: Vec<IgnoredAny> }
     NodeStatus { conditions: Vec<Condition>, addresses: Vec<Address>, node_info: NodeInfo, allocatable: Capacity }
     NodeInfo { kubelet_version: String, kernel_version: String }
-    Capacity { cpu: String, memory: String, storage: String }
+    Capacity { cpu: String, memory: String, storage: String, pods: String }
     PhaseStatus { phase: String, capacity: Capacity }
     PvcSpec { volume_name: String, storage_class_name: String, access_modes: Vec<String> }
     PvSpec {
@@ -524,6 +541,10 @@ fn node(o: &Node, s: &mut Interner) -> Row {
     let roles = join(labels.filter_map(|(k, _)| k.strip_prefix("node-role.kubernetes.io/")));
     let ip = o.status.addresses.iter().find(|a| a.r#type == "InternalIP").map_or("", |a| &a.address);
     let info = &o.status.node_info;
+    let label = |names: &[&str]| {
+        let labels = o.metadata.labels.as_ref();
+        names.iter().find_map(|n| labels?.get(*n)).map_or("", String::as_str)
+    };
     let (cpu, mem) = (usage::cpu(&o.status.allocatable.cpu), usage::memory(&o.status.allocatable.memory));
     let cells = vec![
         t(s, &status),
@@ -537,9 +558,27 @@ fn node(o: &Node, s: &mut Interner) -> Row {
         Cell::MemShare(None, mem),
         Cell::Cpu(cpu),
         Cell::Mem(mem),
+        t(s, label(&["node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type"])),
+        t(s, capacity_type(&label)),
+        t(s, label(&["topology.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/zone"])),
+        Cell::Num(o.status.allocatable.pods.parse().unwrap_or(0)),
         t(s, &info.kernel_version),
     ];
     row(&o.metadata, health, None, cells, s)
+}
+
+/// `spot` or `on-demand`, or empty where the provider doesn't say.
+fn capacity_type<'a>(label: &impl Fn(&[&str]) -> &'a str) -> &'static str {
+    // Karpenter, EKS and AKS name the type. GKE only marks the cheap ones.
+    const TYPES: [&str; 3] =
+        ["karpenter.sh/capacity-type", "eks.amazonaws.com/capacityType", "kubernetes.azure.com/scalesetpriority"];
+    match label(&TYPES).to_lowercase().replace('_', "-").as_str() {
+        "spot" => "spot",
+        "on-demand" | "regular" => "on-demand",
+        "reserved" | "capacity-block" => "reserved",
+        _ if label(&["cloud.google.com/gke-spot", "cloud.google.com/gke-preemptible"]) == "true" => "spot",
+        _ => "",
+    }
 }
 
 fn pod(o: &Pod, s: &mut Interner) -> Row {
@@ -953,6 +992,20 @@ mod tests {
         assert_eq!(*cell("OWNER"), Cell::Text("Deployment/web".into()));
         assert_eq!((cell("CPU/R"), cell("MEM/R")), (&Cell::Cpu(1000), &Cell::Mem(100)));
         assert_eq!(r.labels.as_deref(), Some("app=web,pod-template-hash=5d4f"));
+    }
+
+    #[test]
+    fn node_types_of_each_provider() {
+        for (key, value, want) in [
+            ("eks.amazonaws.com/capacityType", "ON_DEMAND", "on-demand"),
+            ("karpenter.sh/capacity-type", "spot", "spot"),
+            ("cloud.google.com/gke-spot", "true", "spot"),
+            ("other", "spot", ""),
+        ] {
+            let o: Node = serde_json::from_value(json!({"metadata": {"name": "n", "labels": {key: value}}})).unwrap();
+            let r = node(&o, &mut Interner::default());
+            assert_eq!(r.cells[Kind::Nodes.column("CAPACITY").unwrap()], Cell::Text(want.into()), "{key}");
+        }
     }
 
     #[test]

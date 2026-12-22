@@ -14,7 +14,7 @@
 > [!WARNING]
 > **kroak is experimental.** It is an early alpha, tested on local clusters only. Expect rough edges and breaking changes. It can edit and delete resources, so start with `kroak --read-only` on any cluster you care about.
 
-<p align="center"><img src="assets/demo.gif" alt="Filtering pods, opening a service's pods, following merged logs, and listing relations" width="900"></p>
+<p align="center"><img src="assets/demo.gif" alt="Filtering pods, opening a service's pods, following merged logs, listing relations, and the service map" width="900"></p>
 
 ## Quick on big clusters
 
@@ -51,6 +51,26 @@ kroak shows its first rows in 20 to 45 ms and all 10,000 pods in about half a se
 
 <p align="center"><img src="assets/svcmap.png" alt="Ingresses, services, workloads and pods, with two services that have no ready pods" width="820"></p>
 
+`:usage` lists every node with what its pods request and what they use, its instance type, zone, and whether it is spot or on-demand, like [eks-node-viewer](https://github.com/awslabs/eks-node-viewer) without the prices. It works on any cluster.
+
+<p align="center"><img src="assets/usage.gif" alt="Sorting 501 nodes by CPU and memory in use, showing only spot nodes, and opening the pods of one" width="900"></p>
+
+Some things to try there:
+
+| To find | Press |
+|---|---|
+| The busiest nodes | `c` or `m`, then `r` to switch from requested to used |
+| Only spot nodes | `/spot` |
+| One instance type or zone | `/m6i.8xlarge` or `/eu-west-1a` |
+| Spot nodes outside a zone | `/spot !eu-west-1a` |
+| What is running on a node | `Enter` |
+
+### Reach your services
+
+Press `Shift-F` on a pod, service or workload to open a port to it on your computer. The forward stays up while you do other things, and moves to a new pod when the old one is replaced. `:pf` lists them all, and shows why one isn't working.
+
+<p align="center"><img src="assets/portforward.gif" alt="Forwarding a port of a service, then listing the port-forwards" width="900"></p>
+
 ### Follow the connections
 
 Press `Enter` to go deeper: service → pods → containers → logs. Press `Shift-J` on anything to see what it uses and what uses it: owners, services, ingresses, autoscalers, config maps, secrets, volumes and nodes.
@@ -69,6 +89,10 @@ Press `e` to edit in your own `$EDITOR`. You see a diff, and the API server vali
 
 <p align="center"><img src="assets/edit.png" alt="A diff that the server has validated, waiting for confirmation" width="820"></p>
 
+### Show which keys work
+
+The two rows at the bottom list the keys you can use right now: what you can do with the selected object, and how to change the view. With `--read-only`, keys that change something disappear. Press `?` for all of them.
+
 ### Tell you what went wrong
 
 Every status has a symbol as well as a colour, so it reads without colour too. When something fails, kroak says why and what to try next.
@@ -77,7 +101,7 @@ Every status has a symbol as well as a colour, so it reads without colour too. W
 
 **Also included:** describe with recent events, custom resources, scale, restart, delete, shell into a pod, contexts and namespaces, server-side label filters, CPU and memory for nodes, pods and containers.
 
-CPU and memory in use need [metrics-server](https://github.com/kubernetes-sigs/metrics-server). Without it, `:map` shows what pods request.
+CPU and memory in use need [metrics-server](https://github.com/kubernetes-sigs/metrics-server). Without it, `:map` and `:usage` show what pods request.
 
 ## Install
 
@@ -111,7 +135,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 | Key | Action |
 |---|---|
 | `:pods` `:svc shop` `:ctx` | Open a resource, optionally in a namespace |
-| `:map` `:svcmap` | Cluster map, service map |
+| `:map` `:svcmap` `:usage` | Cluster map, service map, node usage |
 | `/text !not` | Filter: all words must match, `!` excludes |
 | `/-l app=web` | Filter by label on the server |
 | `Enter` / `Esc` | Go deeper / go back |
@@ -119,6 +143,7 @@ kroak --context staging    # another context; your kubeconfig is never modified
 | `l` / `p` | Logs / logs of the previous run |
 | `d` / `y` / `e` | Describe / YAML / edit |
 | `s` | Scale a workload, or open a shell in a pod (needs `kubectl`) |
+| `Shift-F` / `:pf` | Port-forward / list port-forwards (`Ctrl-d` stops one) |
 | `r` / `Ctrl-d` | Restart / delete, after you confirm |
 | `Shift-C` / `Shift-M` | Sort by CPU / memory |
 | `0` | All namespaces |
@@ -134,7 +159,8 @@ kroak --context staging    # another context; your kubeconfig is never modified
 
 ## Safety
 
-- `--read-only` disables everything that changes the cluster, including shells.
+- `--read-only` disables everything that changes the cluster, including shells and port-forwards.
+- Port-forwards accept connections from your own computer only.
 - Deleting asks first, and names the context. Namespaces and custom resource definitions need their name typed out.
 - Secret values stay hidden in the YAML view until you press `x`. Editing a secret does show its encoded values.
 - If the API server stops answering, kroak says the data may be old instead of showing it as live.
@@ -144,7 +170,8 @@ kroak --context staging    # another context; your kubeconfig is never modified
 - [x] Live tables, YAML, contexts, namespaces
 - [x] Logs, describe, edit, scale, restart, delete, relations, custom resources, shell
 - [x] Cluster map, service map, CPU and memory
-- [ ] Port-forward, themes, key configuration
+- [x] Port-forward, node usage (on `main`, not in a release yet)
+- [ ] Themes, key configuration
 - [ ] Traces
 
 ## Develop

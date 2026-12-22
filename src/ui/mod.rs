@@ -1,10 +1,11 @@
 //! Drawing. Only visible rows are formatted, whatever the size of the list.
 
+mod hints;
 mod maps;
 pub mod theme;
 
 use crate::app::{App, Check, DocView, Link, Mode, Page, Review, TableView};
-use crate::k8s::{actions::Action, kinds::Kind, watch::Scope};
+use crate::k8s::{actions::Action, watch::Scope};
 use crate::logview::LogView;
 use crate::maps::{ClusterMap, Measure};
 use crate::store::{Health, SortBy, contains, pressure, write_age};
@@ -24,8 +25,10 @@ const GAP: usize = 2;
 const SPLASH_AFTER: Duration = Duration::from_millis(400);
 
 pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
+    // On a short terminal, the list needs the second row more.
+    let footer = if f.area().height >= 14 { 2 } else { 1 };
     let [top, body, bottom] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(footer)]).areas(f.area());
     f.render_widget(status_line(app), top);
 
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().dim());
@@ -34,12 +37,12 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
     let title = title(app);
     f.render_widget(block.title_style(Style::new().not_dim()).title(title), body);
 
-    let local = matches!(app.pages.last(), Some(Page::Table(v)) if v.scope.kind.info().version.is_empty());
+    let local = app.shows_local();
     if let Link::Down(e) = &app.link
         && !local
     {
         let title = format!("Can't reach {}", if app.context.is_empty() { "a cluster" } else { &app.context });
-        problem(f, inner, &title, e, "ctrl-r to retry, or :ctx to choose another context");
+        problem(f, inner, &title, e, "ctrl+r to retry, or :ctx to choose another context");
     } else if matches!(app.link, Link::Connecting) && !local {
         if app.link_since.elapsed() > SPLASH_AFTER {
             let text = vec![Line::from(format!("Connecting to {}…", app.context)), Line::default()];
@@ -54,7 +57,7 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
                 let error = watch.and_then(|w| w.error.as_deref());
                 if let (true, Some(e)) = (v.rows.is_empty(), error) {
                     let title = format!("Can't list {}", v.scope.kind.info().title);
-                    problem(f, inner, &title, e, "try a namespace, like :pods my-namespace, or ctrl-r to retry");
+                    problem(f, inner, &title, e, "try a namespace, like :pods my-namespace, or ctrl+r to retry");
                 } else if v.rows.is_empty() {
                     f.render_widget(empty(watch.is_some_and(|w| w.table.synced), &v.filter), inner);
                 } else {
@@ -73,6 +76,7 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
                     _ if m.tiles.is_empty() => {
                         f.render_widget(empty(nodes.is_some_and(|w| w.table.synced), &m.filter), inner)
                     }
+                    _ if m.list => app.height = maps::usage(f, inner, m, now),
                     _ => app.height = maps::cluster(f, inner, m),
                 }
             }
@@ -91,10 +95,10 @@ pub fn draw(f: &mut Frame, app: &mut App, now: i64) {
             None => {}
         }
     }
-    f.render_widget(prompt(app), bottom);
+    self::footer(f, bottom, app);
     match &app.mode {
         Mode::Help => help(f),
-        Mode::Confirm { .. } | Mode::Scale(..) => question(f, app),
+        Mode::Confirm { .. } | Mode::Scale(..) | Mode::Forward(..) => question(f, app),
         _ => {}
     }
     if !*theme::COLOR {
@@ -156,6 +160,11 @@ fn status_line(app: &App) -> Line<'_> {
         "  ".into(),
         Span::from(state).fg(color),
         if app.read_only { "  read-only".fg(FIREFLY) } else { "".into() },
+        match app.forwards.len() {
+            0 => "".into(),
+            1 => "  1 port-forward".fg(WATER),
+            n => format!("  {n} port-forwards").fg(WATER),
+        },
     ])
 }
 
@@ -226,15 +235,19 @@ fn title(app: &App) -> Line<'static> {
             s.push(format!(" {}", r.edit.subject).into());
         }
         Some(Page::Cluster(m)) => {
-            s.push("cluster map".fg(WATER).bold());
+            s.push(if m.list { "cluster usage" } else { "cluster map" }.fg(WATER).bold());
+            if m.list && m.worst_first {
+                s.push(" sorted by".into());
+            }
             s.push(match (m.measure, m.requested()) {
+                _ if m.list && !m.worst_first => "".into(),
                 (Measure::Cpu, false) => " % of CPU used".into(),
                 (Measure::Cpu, true) => " % of CPU requested".into(),
                 (Measure::Memory, false) => " % of memory used".into(),
                 (Measure::Memory, true) => " % of memory requested".into(),
                 (Measure::Pods, _) => " pods that aren't healthy".into(),
             });
-            if m.worst_first {
+            if m.worst_first && !m.list {
                 s.push(", worst first".into());
             }
             page_state(app, &ClusterMap::scopes(), &m.filter, m.tiles.len(), &mut s);
@@ -271,52 +284,28 @@ fn page_state(app: &App, scopes: &[Scope], filter: &str, shown: usize, s: &mut V
     }
 }
 
-fn prompt(app: &App) -> Line<'_> {
-    match &app.mode {
-        Mode::Command(t) => {
+/// The keys, with typing and messages in the row below them.
+fn footer(f: &mut Frame, area: Rect, app: &App) {
+    let [first, second] = hints::rows(app, area.width as usize);
+    let message = match (&app.mode, &app.flash) {
+        (Mode::Command(t), _) => {
             let rest = app.complete(t).map_or("", |c| &c[t.len()..]);
-            return Line::from(vec![":".fg(FROG).bold(), t.as_str().into(), "█".fg(FROG), rest.dim()]);
+            Some(Line::from(vec![" :".fg(FROG).bold(), t.as_str().into(), "█".fg(FROG), rest.dim()]))
         }
-        Mode::Search(t) => {
-            return Line::from(vec!["/".fg(FROG).bold(), t.as_str().into(), "█".fg(FROG)]);
+        (Mode::Search(t), _) => Some(Line::from(vec![" /".fg(FROG).bold(), t.as_str().into(), "█".fg(FROG)])),
+        (_, Some((text, health, _))) => {
+            let (symbol, color) = theme::status(*health);
+            Some(Line::from(format!(" {symbol}{text}")).fg(color))
         }
-        _ => {}
-    }
-    if let Some((text, health, _)) = &app.flash {
-        let (symbol, color) = theme::status(*health);
-        return Line::from(format!(" {symbol}{text}")).fg(color);
-    }
-    let keys = match app.pages.last() {
-        Some(Page::Doc(d)) => match (d.describe, d.subject.kind, d.reveal) {
-            (true, ..) => "/ search  n/N next/prev  e edit  ctrl-r reload  esc back  ? help",
-            (_, Kind::Secrets, false) => "/ search  n/N next/prev  x reveal values  e edit  esc back  ? help",
-            (_, Kind::Secrets, true) => "/ search  n/N next/prev  x hide values  e edit  esc back  ? help",
-            _ => "/ search  n/N next/prev  m managed fields  e edit  esc back  ? help",
-        },
-        Some(Page::Logs(_)) => "/ filter  s follow  w wrap  t timestamps  p previous run  esc back  ? help",
-        Some(Page::Review(r)) => match r.check {
-            Check::Passed => "y save to the cluster  e edit again  esc discard",
-            Check::Failed(_) => "e edit again  esc discard",
-            Check::Running => "checking with the server…  esc discard",
-            Check::Saving => "saving…",
-        },
-        Some(Page::Cluster(_)) => {
-            "enter pods  c CPU  m memory  p pods  r used/requested  w worst first  d describe  ? help"
-        }
-        Some(Page::Services(_)) => "arrows move  enter open  l logs  d describe  J relations  / filter  ? help",
-        Some(Page::Table(v)) => match v.scope.kind {
-            Kind::Pods => "enter containers  l logs  d describe  y yaml  e edit  s shell  J relations  ? help",
-            Kind::Containers => "enter logs  p previous logs  s shell  d describe  esc back  ? help",
-            Kind::Deployments | Kind::StatefulSets => {
-                "enter pods  l logs  d describe  e edit  s scale  r restart  J relations  ? help"
-            }
-            Kind::Contexts => "enter switch  esc back  ? help",
-            Kind::Relations => "enter go there  d describe  y yaml  esc back  ? help",
-            _ => ": resource  / filter  enter open  d describe  y yaml  e edit  J relations  ? help",
-        },
-        None => "",
+        _ => None,
     };
-    Line::from(format!(" {keys}")).dim()
+    let rows = match (area.height, message) {
+        (0 | 1, message) => vec![message.unwrap_or(first)],
+        (_, message) => vec![first, message.unwrap_or(second)],
+    };
+    for (line, row) in rows.into_iter().zip(area.rows()) {
+        f.render_widget(line, row);
+    }
 }
 
 /// A yes/no or a number, in the middle of the screen.
@@ -329,13 +318,17 @@ fn question(f: &mut Frame, app: &App) {
             lines.push(Line::from(format!(" in context {}", app.context)).dim());
             lines.push(Line::default());
             let answer = match typed {
-                None => Line::from(vec![" y".bold(), " yes   ".into(), "n".bold(), " no".into()]),
+                None => hints::keys(&[("y", "yes"), ("n", "no")]),
                 Some(t) => {
                     lines.push(Line::from(" Everything inside it is deleted too.").fg(CORAL));
                     Line::from(vec![" Type its name to confirm: ".into(), t.as_str().bold(), "█".fg(FROG)])
                 }
             };
             lines.push(answer);
+            if typed.is_some() {
+                lines.push(Line::default());
+                lines.push(hints::keys(&[("enter", "delete"), ("esc", "cancel")]));
+            }
             *action == Action::Delete
         }
         Mode::Scale(subject, text) => {
@@ -343,6 +336,27 @@ fn question(f: &mut Frame, app: &App) {
             lines.push(Line::from(format!(" in context {}", app.context)).dim());
             lines.push(Line::default());
             lines.push(Line::from(vec![" Replicas: ".into(), text.as_str().bold(), "█".fg(FROG)]));
+            lines.push(Line::default());
+            lines.push(hints::keys(&[("enter", "scale"), ("esc", "cancel")]));
+            false
+        }
+        Mode::Forward(offer, at, text) => {
+            lines.push(Line::from(vec![" Forward to ".into(), offer.subject.to_string().bold()]));
+            lines.push(Line::from(format!(" in context {}", app.context)).dim());
+            lines.push(Line::default());
+            lines.push(Line::from(vec![" local:remote  ".into(), text.as_str().bold(), "█".fg(FROG)]));
+            lines.push(Line::default());
+            if offer.ports.is_empty() {
+                lines.push(Line::from(" It declares no ports. Type the one it listens on.").dim());
+            }
+            const SHOWN: usize = 8;
+            for (i, p) in offer.ports.iter().enumerate().skip((at + 1).saturating_sub(SHOWN)).take(SHOWN) {
+                let line = format!(" {} {} {}", if i == *at { "›" } else { " " }, p.number, p.name);
+                lines.push(if i == *at { Line::from(line).fg(WATER) } else { Line::from(line) });
+            }
+            lines.push(Line::default());
+            const KEYS: [(&str, &str); 3] = [("tab", "next port"), ("enter", "start"), ("esc", "cancel")];
+            lines.push(hints::keys(if offer.ports.len() > 1 { &KEYS } else { &KEYS[1..] }));
             false
         }
         _ => return,
@@ -660,34 +674,6 @@ fn highlight(line: &str) -> Vec<(&str, Style)> {
 }
 
 fn help(f: &mut Frame) {
-    const KEYS: &[(&str, &str)] = &[
-        (":pods, :svc, :no …", "open a resource (tab completes)"),
-        (":pods kube-system", "open it in a namespace, or 'all'"),
-        (":ctx, :ns", "contexts, namespaces"),
-        (":map", "every node, by CPU, memory or failing pods"),
-        (":svcmap", "ingress, service, workload, pods"),
-        ("/text !not", "filter; all words must match"),
-        ("/-l app=web", "filter by label on the server"),
-        ("enter", "go deeper: service, pods, containers, logs"),
-        ("shift-j", "everything related to this object"),
-        ("d, y", "describe, YAML"),
-        ("l, p", "logs, logs of the previous run"),
-        ("e", "edit, with a diff before saving"),
-        ("s", "scale a workload, or open a shell in a pod"),
-        ("r", "restart a workload"),
-        ("ctrl-d", "delete"),
-        ("esc, q", "clear filter, then go back"),
-        ("0", "all namespaces"),
-        ("j k g G ctrl-f ctrl-b", "move"),
-        ("shift-n/a/p/s/r/t/o", "sort by name, age, namespace, status,"),
-        ("", "ready, restarts, node (again to reverse)"),
-        ("shift-c, shift-m", "sort by CPU, memory"),
-        ("< >", "sort by previous/next column"),
-        ("ctrl-w", "more columns"),
-        ("ctrl-r", "reload"),
-        (":q, ctrl-c", "quit"),
-    ];
-    let lines = KEYS.iter().map(|(k, d)| Line::from(vec![format!(" {k:<24}").fg(WATER), (*d).into()]));
     let block = Block::bordered().border_type(BorderType::Rounded).title(" keys (any key closes) ");
-    popup(f, lines.collect(), 70, block);
+    popup(f, hints::help(), 80, block);
 }

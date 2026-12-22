@@ -2,6 +2,7 @@ pub mod actions;
 pub mod client;
 pub mod describe;
 pub mod discover;
+pub mod forward;
 pub mod kinds;
 pub mod logs;
 pub mod relations;
