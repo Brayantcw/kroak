@@ -18,6 +18,7 @@ jobs:
       - run: cargo test --locked
   install-script:
     strategy:
+      fail-fast: false
       matrix: { os: [ubuntu-latest, ubuntu-22.04-arm, macos-latest] }
     runs-on: ${{ matrix.os }}
     steps:

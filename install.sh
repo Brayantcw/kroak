@@ -32,9 +32,14 @@ target() {
 }
 
 # "releases/latest" leaves out pre-releases, so ask for the newest of all.
+# The API limits requests per address, which shared networks can use up. The
+# feed does not use the API, but may list a version that is still being built.
 newest() {
-  curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" |
-    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1
+  tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null |
+    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+  [ -n "$tag" ] || tag=$(curl -fsSL "https://github.com/$REPO/releases.atom" |
+    sed -n 's|.*/releases/tag/\([^"]*\)".*|\1|p' | head -n 1)
+  say "$tag"
 }
 
 checksum() {
