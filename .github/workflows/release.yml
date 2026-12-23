@@ -18,7 +18,8 @@ jobs:
       - run: |
           for t in ${{ matrix.targets }}; do
             cargo build --release --locked --target "$t"
-            tar -czf "kroak-$t.tar.gz" -C "target/$t/release" kroak
+            python3 scripts/third-party.py "$t" > THIRD-PARTY-LICENSES.txt
+            tar -czf "kroak-$t.tar.gz" LICENSE THIRD-PARTY-LICENSES.txt -C "target/$t/release" kroak
           done
       - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.os }}", path: "*.tar.gz", if-no-files-found: error }

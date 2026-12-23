@@ -16,3 +16,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+  install-script:
+    strategy:
+      matrix: { os: [ubuntu-latest, ubuntu-22.04-arm, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: KROAK_DIR="$HOME/kroak-bin" sh install.sh && "$HOME/kroak-bin/kroak" --version

@@ -5,7 +5,8 @@ edition = "2024"
 rust-version = "1.95"
 description = "A friendly, fast Kubernetes terminal UI built for big clusters"
 repository = "https://github.com/Brayantcw/kroak"
-# No license has been chosen yet, so this must not go to crates.io.
+license = "Apache-2.0"
+# Not on crates.io yet. Published versions there can never be deleted.
 publish = false
 
 [dependencies]

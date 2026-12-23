@@ -111,23 +111,44 @@ CPU and memory in use need [metrics-server](https://github.com/kubernetes-sigs/m
 
 ## Install
 
-Download a build for macOS or Linux (Apple silicon, Intel and ARM) from the [releases page](https://github.com/Brayantcw/kroak/releases), or in one go:
+With [Homebrew](https://brew.sh), on macOS or Linux:
 
 ```sh
-# Pick one: aarch64-apple-darwin, x86_64-apple-darwin,
-#           x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
-TARGET=aarch64-apple-darwin
-curl -L https://github.com/Brayantcw/kroak/releases/download/v0.1.0-alpha.4/kroak-$TARGET.tar.gz | tar -xz
-./kroak --version
+brew install brayantcw/tap/kroak
 ```
 
-If you download it with a browser on macOS, clear the quarantine flag first, since the builds are not signed yet: `xattr -d com.apple.quarantine kroak`.
+Or with the install script, which picks the right build and checks it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Brayantcw/kroak/main/install.sh | sh
+```
+
+It installs to `/usr/local/bin` if you can write there, otherwise to `~/.local/bin`. Set `KROAK_DIR` or `KROAK_VERSION` (put them before `sh`) to choose the folder or the version.
+
+There are builds for Apple silicon, Intel and ARM. Linux needs glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12.
+
+<details>
+<summary>Other ways: download it yourself, or build it</summary>
+
+Take a build from the [releases page](https://github.com/Brayantcw/kroak/releases). If you download it with a browser on macOS, clear the quarantine flag first, since the builds are not signed yet: `xattr -d com.apple.quarantine kroak`.
 
 Or build it with Rust 1.95 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/Brayantcw/kroak
 ```
+
+</details>
+
+## Upgrade
+
+| Installed with | Run |
+|---|---|
+| Homebrew | `brew update && brew upgrade kroak` |
+| Install script or a download | The install script again. It replaces the kroak you have, where it is |
+| Cargo | The `cargo install` command again |
+
+Your settings in `~/.config/kroak/config.yaml` are kept. `kroak --version` shows what you have.
 
 ## Usage
 
@@ -265,4 +286,4 @@ CI runs both on Linux and macOS. The benchmark scripts are in [`bench/`](bench).
 
 ## License
 
-No license has been chosen yet. You are welcome to read the code and try the builds, but it is not open source for now: all rights are reserved.
+Copyright 2026 Brayan Torres. kroak is open source under the [Apache License 2.0](LICENSE): you may use, change and share it, also at work, as long as you keep the license and copyright notices.
