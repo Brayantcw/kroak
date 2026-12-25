@@ -2,13 +2,15 @@
   <img src="assets/banner.png" alt="kroak, a friendly Rust CLI for Kubernetes. A pixel art frog sits on a lily pad." width="100%">
 </p>
 
+<h1 align="center">kroak: a fast Kubernetes TUI</h1>
+
 <p align="center">
   <a href="https://github.com/Brayantcw/kroak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Brayantcw/kroak/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/Brayantcw/kroak/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Brayantcw/kroak?include_prereleases&color=6CCB5F&labelColor=10271D"></a>
   <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-FF8A75?labelColor=10271D">
 </p>
 
-**kroak** is a terminal UI for Kubernetes that stays quick on big clusters. Browse live resources, follow merged logs, and jump from any object to everything connected to it. If you know k9s, you already know most of the keys.
+**kroak** is a fast terminal UI (TUI) for Kubernetes and an alternative to [k9s](https://github.com/derailed/k9s), written in Rust to stay quick on big clusters. Browse live resources, follow merged logs, and jump from any object to everything connected to it. If you know k9s, you [already know most of the keys](#coming-from-k9s).
 
 > [!WARNING]
 > **kroak can edit and delete resources**, and it has been tested on local clusters only so far. Start with `kroak --read-only` on any cluster you care about.
@@ -37,6 +39,15 @@ kroak shows its first rows in 20 to 45 ms and all 10,000 pods in about half a se
 - To repeat it, use [`bench/load.py`](bench/load.py) and [`bench/measure.py`](bench/measure.py) on a throwaway cluster.
 
 </details>
+
+## Coming from k9s
+
+These work as you expect: `:` to go to a resource, `/` to filter, `l` logs, `d` describe, `y` YAML, `e` edit, `s` shell, `Shift-F` port-forward and `Ctrl-D` delete. You can [change the keys](#choose-your-own-keys).
+
+- **Try kroak if** k9s feels slow or heavy on a big cluster, or you want a [map of your nodes](#see-the-whole-cluster), a view of how traffic reaches your pods, or a diff before an edit is saved.
+- **Stay with k9s if** you depend on its plugins or skins. kroak has neither yet, and it is a much younger project.
+
+Both use your kubeconfig, so you can have them side by side.
 
 ## What it does
 
@@ -281,7 +292,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-CI runs both on Linux and macOS. The benchmark scripts are in [`bench/`](bench).
+CI runs both on Linux. The benchmark scripts are in [`bench/`](bench).
 
 ## License
 
