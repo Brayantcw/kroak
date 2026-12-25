@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Brayantcw/kroak/main/install.sh | sh
 #
-# KROAK_VERSION=v0.1.0-alpha.4  install this version instead of the newest
-# KROAK_DIR=/some/folder        install there
+# KROAK_VERSION=v1.0.0  install this version instead of the newest
+# KROAK_DIR=/some/folder install there
 set -eu
 
 REPO=Brayantcw/kroak

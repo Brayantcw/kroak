@@ -5,14 +5,13 @@
 <p align="center">
   <a href="https://github.com/Brayantcw/kroak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Brayantcw/kroak/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/Brayantcw/kroak/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Brayantcw/kroak?include_prereleases&color=6CCB5F&labelColor=10271D"></a>
-  <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-F2C94C?labelColor=10271D">
   <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-FF8A75?labelColor=10271D">
 </p>
 
 **kroak** is a terminal UI for Kubernetes that stays quick on big clusters. Browse live resources, follow merged logs, and jump from any object to everything connected to it. If you know k9s, you already know most of the keys.
 
 > [!WARNING]
-> **kroak is experimental.** It is an early alpha, tested on local clusters only. Expect rough edges and breaking changes. It can edit and delete resources, so start with `kroak --read-only` on any cluster you care about.
+> **kroak can edit and delete resources**, and it has been tested on local clusters only so far. Start with `kroak --read-only` on any cluster you care about.
 
 <p align="center"><img src="assets/demo.gif" alt="Filtering pods, opening a service's pods, following merged logs, listing relations, and the service map" width="900"></p>
 
