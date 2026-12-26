@@ -33,12 +33,20 @@ target() {
 
 # "releases/latest" leaves out pre-releases, so ask for the newest of all.
 # The API limits requests per address, which shared networks can use up. The
-# feed does not use the API, but may list a version that is still being built.
+# feed does not use the API, but also lists versions that are still being built,
+# so take the first one that has its files.
 newest() {
   tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null |
     sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-  [ -n "$tag" ] || tag=$(curl -fsSL "https://github.com/$REPO/releases.atom" |
-    sed -n 's|.*/releases/tag/\([^"]*\)".*|\1|p' | head -n 1)
+  if [ -z "$tag" ]; then
+    for t in $(curl -fsSL "https://github.com/$REPO/releases.atom" |
+      sed -n 's|.*/releases/tag/\([^"]*\)".*|\1|p'); do
+      if curl -fsSL -o /dev/null "https://github.com/$REPO/releases/download/$t/SHA256SUMS" 2>/dev/null; then
+        tag=$t
+        break
+      fi
+    done
+  fi
   say "$tag"
 }
 
@@ -60,7 +68,7 @@ main() {
     dir=$KROAK_DIR
   elif [ -n "$old" ]; then
     case $(readlink "$old" || true) in
-      *Cellar*) fail "this kroak came from Homebrew. Upgrade it with: brew upgrade kroak" ;;
+      *Cellar*) fail "this kroak came from Homebrew. Upgrade it with: brew upgrade brayantcw/tap/kroak" ;;
     esac
     dir=$(dirname "$old")
   elif [ -w /usr/local/bin ]; then

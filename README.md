@@ -154,7 +154,7 @@ cargo install --locked --git https://github.com/Brayantcw/kroak
 
 | Installed with | Run |
 |---|---|
-| Homebrew | `brew update && brew upgrade kroak` |
+| Homebrew | `brew update && brew upgrade brayantcw/tap/kroak` |
 | Install script or a download | The install script again. It replaces the kroak you have, where it is |
 | Cargo | The `cargo install` command again |
 
