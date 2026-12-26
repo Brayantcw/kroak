@@ -122,7 +122,9 @@ They look in all namespaces unless you add `-n`. `kroak mcp` serves the same ans
 claude mcp add kroak -- kroak mcp
 ```
 
-These commands only read. Values of secrets are never included, and what looks like a credential in logs or settings is hidden, but that can't catch everything. The answers go to the AI you connect, so check that it may see your cluster's logs.
+To show an agent only one namespace, use `kroak mcp -n shop`. It then sees nothing of other namespaces but the total room on the nodes. For a hard limit, give kroak an account that may read no more than that.
+
+These commands only read. Values of secrets are never included, and what looks like a credential in logs or settings is hidden, but that can't catch everything. The answers go to the AI you connect, so check that it may see your cluster's logs. Applications decide what their logs and messages say, so an agent that can also change things should ask you first.
 
 [How it compares](bench/agents/README.md) with a general Kubernetes MCP server.
 

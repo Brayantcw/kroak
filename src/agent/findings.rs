@@ -1,14 +1,16 @@
 //! Rules that turn a snapshot into a short list of what is wrong.
 
 use super::{
-    age,
-    snapshot::{Ref, Snapshot, arr, condition, matches, num, selects, st, time},
+    age, redact,
+    snapshot::{Ref, Snapshot, arr, at, condition, matches, num, seen, selects, st, time, used_by_pod},
 };
 use crate::k8s::kinds::Kind;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Not a fault: someone asked for it.
+const HELD: &str = "is held back from scheduling";
 /// Starting up is not a problem yet.
 const GRACE: i64 = 60;
 /// How long a crash counts after the container came back.
@@ -48,7 +50,7 @@ impl Finding {
             severity,
             object: subject.to_string(),
             problem: problem.into(),
-            detail: super::redact::line(&detail.into()),
+            detail: redact::short(&detail.into()),
             pods: None,
             since: None,
             takes_down: vec![],
@@ -81,8 +83,18 @@ fn spec_of<'a>(pod: &'a Value, name: &str) -> &'a Value {
     all.find(|c| st(c, "/name") == name).unwrap_or(&Value::Null)
 }
 
+fn is_sidecar(container: &Value) -> bool {
+    st(container, "/restartPolicy") == "Always"
+}
+
+/// Ports of the containers that keep running.
+fn ports(pod_spec: &Value) -> impl Iterator<Item = &Value> {
+    let sidecars = arr(pod_spec, "/initContainers").iter().filter(|c| is_sidecar(c));
+    arr(pod_spec, "/containers").iter().chain(sidecars).flat_map(|c| arr(c, "/ports"))
+}
+
 pub fn declared_ports(pod_spec: &Value) -> BTreeSet<i64> {
-    arr(pod_spec, "/containers").iter().flat_map(|c| arr(c, "/ports")).map(|p| num(p, "/containerPort")).collect()
+    ports(pod_spec).map(|p| num(p, "/containerPort")).collect()
 }
 
 /// `http GET :8080/healthz`
@@ -121,7 +133,10 @@ fn crash(pod: &Value, status: &Value, ended: &Value, init: bool) -> Trouble {
     let mut problem = String::from("keeps crashing");
     if st(ended, "/reason") == "OOMKilled" {
         problem = "runs out of memory (OOMKilled)".into();
-        let limit = st(spec_of(pod, name), "/resources/limits/memory");
+        let limit = match st(spec_of(pod, name), "/resources/limits/memory") {
+            "" => st(pod, "/spec/resources/limits/memory"),
+            limit => limit,
+        };
         let limit = if limit.is_empty() {
             "no memory limit, so the node ran out".into()
         } else {
@@ -148,7 +163,10 @@ pub fn pod_trouble(s: &Snapshot, pod: &Value) -> Option<Trouble> {
     if is_done(pod) {
         return None;
     }
-    if let Some(("False", _, message)) = condition(pod, "PodScheduled") {
+    if let Some(("False", reason, message)) = condition(pod, "PodScheduled") {
+        if reason == "SchedulingGated" {
+            return trouble(HELD, "something has to remove its scheduling gates first".into(), None);
+        }
         return trouble("cannot be scheduled", message.into(), None);
     }
 
@@ -158,7 +176,7 @@ pub fn pod_trouble(s: &Snapshot, pod: &Value) -> Option<Trouble> {
     for (c, init) in &all {
         let name = st(c, "/name");
         let last = &c["lastState"]["terminated"];
-        if let Some(w) = c.pointer("/state/waiting") {
+        if let Some(w) = at(c, "/state/waiting") {
             let message = st(w, "/message");
             match st(w, "/reason") {
                 "CrashLoopBackOff" => return Some(crash(pod, c, last, *init)),
@@ -172,7 +190,7 @@ pub fn pod_trouble(s: &Snapshot, pod: &Value) -> Option<Trouble> {
                 reason => return trouble("cannot start a container", format!("'{name}' {reason}: {message}"), None),
             }
         }
-        if let Some(t) = c.pointer("/state/terminated")
+        if let Some(t) = at(c, "/state/terminated")
             && num(t, "/exitCode") != 0
         {
             return Some(crash(pod, c, t, *init));
@@ -181,8 +199,7 @@ pub fn pod_trouble(s: &Snapshot, pod: &Value) -> Option<Trouble> {
             return Some(crash(pod, c, last, *init));
         }
         let started = time(c, "/state/running/startedAt");
-        let sidecar = st(spec_of(pod, name), "/restartPolicy") == "Always";
-        if *init && !sidecar && started > 0 && s.now - started > GRACE {
+        if *init && !is_sidecar(spec_of(pod, name)) && started > 0 && s.now - started > GRACE {
             let detail = format!("init container '{name}' has not finished after {}", age(started, s.now));
             return trouble("is stuck starting", detail, Some(name));
         }
@@ -198,7 +215,18 @@ pub fn pod_trouble(s: &Snapshot, pod: &Value) -> Option<Trouble> {
     let since = arr(pod, "/status/conditions").iter().find(|c| st(c, "/type") == "Ready");
     let since = since.map_or(0, |c| time(c, "/lastTransitionTime"));
     if !is_ready(pod) && s.now - since > GRACE / 3 {
-        let waiting = all.iter().find(|(c, init)| !init && c["ready"] == false)?.0;
+        let stays = |c: &Value, init: bool| !init || is_sidecar(spec_of(pod, st(c, "/name")));
+        // A helper that finished its work is not ready either.
+        let finished = |c: &Value| at(c, "/state/terminated").is_some_and(|t| num(t, "/exitCode") == 0);
+        let waiting = all.iter().find(|(c, init)| stays(c, *init) && c["ready"] == false && !finished(c));
+        let Some((waiting, _)) = waiting else {
+            // Set by something outside the pod, such as a load balancer.
+            let mut gates = arr(pod, "/spec/readinessGates").iter().map(|g| st(g, "/conditionType"));
+            let gate = gates.find(|g| condition(pod, g).is_none_or(|c| c.0 != "True"))?;
+            let why = condition(pod, gate).map_or(String::new(), |c| format!(": {} {}", c.1, c.2));
+            let detail = format!("its containers are ready, but readiness gate '{gate}' is not met{why}");
+            return Some(Trouble { problem: "is not ready".into(), detail, container: None, since });
+        };
         let name = st(waiting, "/name");
         let spec = spec_of(pod, name);
         let mut detail = format!("container '{name}' runs but is not ready");
@@ -264,7 +292,7 @@ fn nodes(s: &Snapshot, out: &mut Vec<Finding>) {
                 out.push(Finding::new(Warning, me.clone(), format!("has {}", st(c, "/type")), st(c, "/message")));
             }
         }
-        if n.pointer("/spec/unschedulable") == Some(&Value::Bool(true)) {
+        if at(n, "/spec/unschedulable") == Some(&Value::Bool(true)) {
             out.push(Finding::new(Info, me, "is cordoned", "new pods are not placed here"));
         }
     }
@@ -280,7 +308,12 @@ fn pods(s: &Snapshot, out: &mut Vec<Finding>) {
             continue;
         }
         let owner = s.owner(p);
-        if !is_done(p) {
+        let failed = st(p, "/status/phase") == "Failed";
+        // Evicted pods stay behind after they are replaced.
+        if failed && owner.kind != "Pod" && s.get(&owner).map(replicas).is_some_and(|(want, ready)| ready >= want) {
+            continue;
+        }
+        if !is_done(p) && !failed {
             *total.entry(owner.clone()).or_insert(0) += 1;
             *ready.entry(owner.clone()).or_insert(0) += usize::from(is_ready(p));
         }
@@ -294,15 +327,18 @@ fn pods(s: &Snapshot, out: &mut Vec<Finding>) {
     }
     for ((owner, problem), (n, t)) in groups {
         let serving = ready.get(&owner).copied().unwrap_or(0);
-        let severity = if serving == 0 { Critical } else { Warning };
-        let mut detail = t.detail;
+        let severity = match serving {
+            _ if problem == HELD => Info,
+            0 => Critical,
+            _ => Warning,
+        };
+        let mut f = Finding::new(severity, owner.clone(), problem, t.detail);
         if serving > 0 && owner.kind == "Deployment" {
             let d = s.get(&owner).unwrap_or(&Value::Null);
             if num(d, "/status/replicas") > num(d, "/status/updatedReplicas") {
-                detail += ". The new version is not rolled out: pods of the old version still serve";
+                f.detail += ". The new version is not rolled out: pods of the old version still serve";
             }
         }
-        let mut f = Finding::new(severity, owner.clone(), problem, detail);
         if owner.kind != "Pod" {
             f.pods = Some(format!("{n} of {}", total.get(&owner).copied().unwrap_or(n).max(n)));
         }
@@ -315,36 +351,68 @@ fn is_running(pod: &Value) -> bool {
     matches!(st(pod, "/status/phase"), "Running" | "Pending")
 }
 
-/// Workloads that miss pods, when no pod explains it.
+/// Workloads that miss pods or can't be updated, when no pod explains it.
 fn workloads(s: &Snapshot, out: &mut Vec<Finding>) {
+    let explained: BTreeSet<Ref> = out.iter().map(|f| f.subject.clone()).collect();
     for kind in ["Deployment", "StatefulSet", "DaemonSet"] {
         for w in s.all(kind) {
-            let me = Ref::of(w);
-            if out.iter().any(|f| f.subject == me) {
+            let (want, ready) = replicas(w);
+            let refused = condition(w, "ReplicaFailure").filter(|c| c.0 == "True").map(|c| c.2);
+            let stalled = condition(w, "Progressing").filter(|c| c.0 == "False").map(|c| c.2);
+            if want == 0 || ready >= want && refused.is_none() && stalled.is_none() {
                 continue;
             }
-            let (want, ready) = replicas(w);
+            let me = Ref::of(w);
+            if explained.contains(&me) {
+                continue;
+            }
             if ready >= want {
+                let why = refused.or(stalled).unwrap_or_default();
+                let mut f = Finding::new(Warning, me, "cannot roll out its new version", why);
+                f.detail += ". Pods of the old version still serve";
+                out.push(f);
                 continue;
             }
             let severity = if ready == 0 { Critical } else { Warning };
-            let refused = condition(w, "ReplicaFailure").filter(|c| c.0 == "True").map(|c| c.2);
-            let refused = refused.or_else(|| s.event(&me, &["FailedCreate"]).map(|e| st(e, "/message")));
+            let event = || s.event(&me, &["FailedCreate"]).filter(|e| s.now - seen(e) < RECENT);
             if let Some(why) = refused {
                 out.push(Finding::new(severity, me, "cannot create its pods", why));
-            } else if s.now - time(w, "/metadata/creationTimestamp") > GRACE {
-                let why = condition(w, "Progressing").filter(|c| c.0 == "False").map_or("", |c| c.2);
-                out.push(Finding::new(severity, me, format!("has {ready} of {want} pods ready"), why));
+            } else if is_settling(s, w, &me) {
+            } else if let Some(e) = event() {
+                out.push(Finding::new(severity, me, "cannot create its pods", st(e, "/message")));
+            } else {
+                let problem = format!("has {ready} of {want} pods ready");
+                out.push(Finding::new(severity, me, problem, stalled.unwrap_or_default()));
             }
         }
     }
+}
+
+/// Whether missing pods are normal: it was just made, scaled, updated or restarted.
+fn is_settling(s: &Snapshot, w: &Value, me: &Ref) -> bool {
+    let recent = |t: i64| s.now - t < GRACE;
+    let changed = |o: &Value, name: &str| {
+        let c = arr(o, "/status/conditions").iter().find(|c| st(c, "/type") == name && st(c, "/status") == "False");
+        c.is_some_and(|c| recent(time(c, "/lastTransitionTime")))
+    };
+    recent(time(w, "/metadata/creationTimestamp"))
+        || num(w, "/status/observedGeneration") < num(w, "/metadata/generation")
+        || changed(w, "Available")
+        || s.here("Pod", &me.ns).iter().any(|p| {
+            let young = || {
+                recent(time(p, "/metadata/creationTimestamp"))
+                    || recent(time(p, "/metadata/deletionTimestamp"))
+                    || changed(p, "Ready")
+            };
+            !is_ready(p) && s.owner(p) == *me && young()
+        })
 }
 
 /// Wanted and ready pods.
 pub fn replicas(w: &Value) -> (i64, i64) {
     match st(w, "/kind") {
         "DaemonSet" => (num(w, "/status/desiredNumberScheduled"), num(w, "/status/numberReady")),
-        _ => (w.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1), num(w, "/status/readyReplicas")),
+        _ => (at(w, "/spec/replicas").and_then(Value::as_i64).unwrap_or(1), num(w, "/status/readyReplicas")),
     }
 }
 
@@ -363,7 +431,8 @@ fn jobs(s: &Snapshot, out: &mut Vec<Finding>) {
     for (owner, j) in newest {
         let Some((_, reason, message)) = condition(j, "Failed").filter(|c| c.0 == "True") else { continue };
         let name = st(j, "/metadata/name");
-        let mut mine = s.all("Pod").iter().filter(|p| st(p, "/metadata/labels/job-name") == name);
+        let mut mine =
+            s.here("Pod", st(j, "/metadata/namespace")).iter().filter(|p| st(p, "/metadata/labels/job-name") == name);
         let ended = mine.find_map(|p| {
             arr(p, "/status/containerStatuses").iter().find(|c| num(c, "/state/terminated/exitCode") != 0)
         });
@@ -381,17 +450,15 @@ fn jobs(s: &Snapshot, out: &mut Vec<Finding>) {
 
 /// Pods a service sends traffic to, ready or not.
 pub fn behind<'a>(s: &'a Snapshot, service: &'a Value) -> impl Iterator<Item = &'a Value> {
-    s.all("Pod").iter().filter(move |p| {
-        p["metadata"]["namespace"] == service["metadata"]["namespace"]
-            && !is_done(p)
-            && matches(service.pointer("/spec/selector"), p.pointer("/metadata/labels"))
-    })
+    let selector = at(service, "/spec/selector");
+    let here = s.here("Pod", st(service, "/metadata/namespace")).iter();
+    here.filter(move |p| matches(selector, at(p, "/metadata/labels")) && !is_done(p))
 }
 
 fn services(s: &Snapshot, out: &mut Vec<Finding>) {
     for svc in s.all("Service") {
         let me = Ref::of(svc);
-        let Some(selector) = svc.pointer("/spec/selector").and_then(Value::as_object).filter(|o| !o.is_empty()) else {
+        let Some(selector) = at(svc, "/spec/selector").and_then(Value::as_object).filter(|o| !o.is_empty()) else {
             continue;
         };
         if st(svc, "/spec/type") == "ExternalName" || !s.knows("Pod") {
@@ -399,11 +466,9 @@ fn services(s: &Snapshot, out: &mut Vec<Finding>) {
         }
         let pods: Vec<&Value> = behind(s, svc).collect();
         if pods.is_empty() {
-            let wanted = |w: &&Value| {
-                w["metadata"]["namespace"] == svc["metadata"]["namespace"]
-                    && matches(svc.pointer("/spec/selector"), w.pointer("/spec/template/metadata/labels"))
-            };
-            let maker = ["Deployment", "StatefulSet", "DaemonSet"].iter().find_map(|k| s.all(k).iter().find(wanted));
+            let wanted = |w: &&Value| matches(at(svc, "/spec/selector"), at(w, "/spec/template/metadata/labels"));
+            let mut kinds = ["Deployment", "StatefulSet", "DaemonSet"].iter();
+            let maker = kinds.find_map(|k| s.here(k, &me.ns).iter().find(wanted));
             if let Some(w) = maker {
                 let r = Ref::of(w);
                 if let Some(f) = out.iter_mut().find(|f| f.subject == r) {
@@ -416,7 +481,7 @@ fn services(s: &Snapshot, out: &mut Vec<Finding>) {
             let text = join(selector.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))));
             let mut detail = format!("no pod has its selector's labels ({text})");
             for key in selector.keys() {
-                let near = s.all("Pod").iter().filter(|p| p["metadata"]["namespace"] == svc["metadata"]["namespace"]);
+                let near = s.here("Pod", &me.ns).iter();
                 let have: BTreeSet<&str> =
                     near.filter_map(|p| p["metadata"]["labels"].get(key)?.as_str()).take(200).collect();
                 if !have.is_empty() {
@@ -429,6 +494,9 @@ fn services(s: &Snapshot, out: &mut Vec<Finding>) {
         }
         let ready: Vec<&&Value> = pods.iter().filter(|p| is_ready(p)).collect();
         if ready.is_empty() {
+            if svc["spec"]["publishNotReadyAddresses"] == true {
+                continue;
+            }
             let owners: BTreeSet<Ref> = pods.iter().map(|p| s.owner(p)).collect();
             for f in out.iter_mut().filter(|f| owners.contains(&f.subject)) {
                 f.takes_down.push(me.to_string());
@@ -440,20 +508,20 @@ fn services(s: &Snapshot, out: &mut Vec<Finding>) {
         }
         for p in arr(svc, "/spec/ports") {
             let target = p.get("targetPort").unwrap_or(&p["port"]);
-            let spec = &ready[0]["spec"];
-            let declared = declared_ports(spec);
+            // During an update, pods may differ. One that has the port is enough.
             if let Some(name) = target.as_str() {
-                let mut ports = arr(spec, "/containers").iter().flat_map(|c| arr(c, "/ports"));
-                if !ports.any(|p| st(p, "/name") == name) {
+                if !ready.iter().any(|p| ports(&p["spec"]).any(|p| st(p, "/name") == name)) {
                     let detail = format!("its target port '{name}' is not a port name of its pods");
                     out.push(Finding::new(Critical, me.clone(), "sends traffic to a port that isn't there", detail));
                 }
-            } else if let Some(port) = target.as_i64()
-                && !declared.is_empty()
-                && !declared.contains(&port)
-            {
+            } else if let Some(port) = target.as_i64() {
+                let fits = |declared: BTreeSet<i64>| declared.is_empty() || declared.contains(&port);
+                if ready.iter().any(|p| fits(declared_ports(&p["spec"]))) {
+                    continue;
+                }
                 // Declaring ports is optional, so this is a strong hint and not proof.
-                let detail = format!("target port {port}, but its pods declare only port {}", join(&declared));
+                let declared = join(declared_ports(&ready[0]["spec"]));
+                let detail = format!("target port {port}, but its pods declare only port {declared}");
                 out.push(Finding::new(Warning, me.clone(), "probably sends traffic to the wrong port", detail));
             }
         }
@@ -463,7 +531,7 @@ fn services(s: &Snapshot, out: &mut Vec<Finding>) {
 /// Service name and port of every backend of an ingress.
 pub fn backends(ingress: &Value) -> impl Iterator<Item = &Value> {
     let paths = arr(ingress, "/spec/rules").iter().flat_map(|r| arr(r, "/http/paths"));
-    paths.filter_map(|p| p.pointer("/backend/service")).chain(ingress.pointer("/spec/defaultBackend/service"))
+    paths.filter_map(|p| at(p, "/backend/service")).chain(at(ingress, "/spec/defaultBackend/service"))
 }
 
 fn ingresses(s: &Snapshot, out: &mut Vec<Finding>) {
@@ -474,17 +542,20 @@ fn ingresses(s: &Snapshot, out: &mut Vec<Finding>) {
         let me = Ref::of(ing);
         let mut said = BTreeSet::new();
         for b in backends(ing) {
+            // The AWS load balancer controller's word for an action, such as a redirect.
+            if st(b, "/port/name") == "use-annotation" {
+                continue;
+            }
             let service = Ref::new("Service", &me.ns, st(b, "/name"));
             let Some(svc) = s.get(&service) else {
                 if said.insert(service.clone()) {
-                    let there = s.all("Service").iter().filter(|o| st(o, "/metadata/namespace") == me.ns);
-                    let there = join(there.take(8).map(|o| st(o, "/metadata/name")));
+                    let there = join(s.here("Service", &me.ns).iter().take(8).map(|o| st(o, "/metadata/name")));
                     let detail = format!("it routes to {service}, which does not exist. Services there: {there}");
                     out.push(Finding::new(Critical, me.clone(), "routes to a missing service", detail));
                 }
                 continue;
             };
-            let has = |p: &Value| match b.pointer("/port/number") {
+            let has = |p: &Value| match at(b, "/port/number") {
                 Some(n) => p["port"] == *n,
                 None => p["name"] == b["port"]["name"],
             };
@@ -504,17 +575,22 @@ fn claims(s: &Snapshot, out: &mut Vec<Finding>) {
             continue;
         }
         let class = st(c, "/spec/storageClassName");
-        let known = |o: &Value| st(o, "/metadata/name") == class;
-        let users = s.all("Pod").iter().any(|p| {
-            st(p, "/metadata/namespace") == me.ns
-                && super::snapshot::used_by_pod(p, "PersistentVolumeClaim").contains(&me.name.as_str())
-        });
-        if !class.is_empty() && s.knows("StorageClass") && !s.all("StorageClass").iter().any(known) {
+        let found = s.get(&Ref::new("StorageClass", "", class));
+        let users = || {
+            let uses = |p: &Value| used_by_pod(p, "PersistentVolumeClaim").contains(&me.name.as_str());
+            s.here("Pod", &me.ns).iter().any(uses)
+        };
+        if !class.is_empty() && s.knows("StorageClass") && found.is_none() {
             let names = join(s.all("StorageClass").iter().map(|o| st(o, "/metadata/name")));
             let detail = format!("its storage class '{class}' does not exist. Available: {names}");
             out.push(Finding::new(Critical, me, "gets no volume", detail));
-        } else if users || phase == "Lost" {
+        } else if phase == "Lost" || users() {
             let event = s.event(&me, &["ProvisioningFailed", "FailedBinding"]);
+            // It waits for its pod to get a node, so the pod has the problem.
+            let waits = found.is_some_and(|c| c["volumeBindingMode"] == "WaitForFirstConsumer");
+            if waits && event.is_none() && phase != "Lost" {
+                continue;
+            }
             out.push(Finding::new(Critical, me, "gets no volume", event.map_or(phase, |e| st(e, "/message"))));
         }
     }
@@ -522,34 +598,57 @@ fn claims(s: &Snapshot, out: &mut Vec<Finding>) {
 
 /// Policies that let in only pods that don't exist, so nobody gets through.
 fn policies(s: &Snapshot, out: &mut Vec<Finding>) {
-    for p in s.all("NetworkPolicy") {
+    let inward = |p: &&Value| {
+        let types = arr(p, "/spec/policyTypes");
+        types.is_empty() || types.iter().any(|t| t == "Ingress")
+    };
+    let guards = |p: &Value, pod: &Value| selects(&p["spec"]["podSelector"], at(pod, "/metadata/labels"));
+    for p in s.all("NetworkPolicy").iter().filter(inward) {
         let me = Ref::of(p);
-        let here = || s.all("Pod").iter().filter(|o| st(o, "/metadata/namespace") == me.ns && !is_done(o));
-        let labels = |o: &Value| o.pointer("/metadata/labels").cloned();
-        let guarded = here().filter(|o| selects(&p["spec"]["podSelector"], labels(o).as_ref())).count();
-        let rules = arr(p, "/spec/ingress");
-        // A policy without rules denies on purpose, and other policies can add to it.
-        if guarded == 0 || rules.is_empty() {
+        // A policy without rules denies on purpose.
+        if arr(p, "/spec/ingress").is_empty() || !lets_nobody_in(s, p) {
             continue;
         }
-        // Only what can be judged from this namespace: plain pod selectors.
-        let peers: Vec<&Value> = rules.iter().flat_map(|r| arr(r, "/from")).collect();
-        let open = rules.iter().any(|r| arr(r, "/from").is_empty());
-        let local = |p: &&Value| p.get("podSelector").is_some() && p.get("namespaceSelector").is_none();
-        if open || !peers.iter().all(local) {
+        let here = s.here("Pod", &me.ns).iter().filter(|o| !is_done(o));
+        // Policies add up, so another one may still let traffic in.
+        let others: Vec<&Value> = s.here("NetworkPolicy", &me.ns).iter().filter(inward).collect();
+        let others: Vec<&Value> = others.into_iter().filter(|q| !lets_nobody_in(s, q)).collect();
+        let cut_off = here.filter(|pod| guards(p, pod) && !others.iter().any(|q| guards(q, pod))).count();
+        if cut_off == 0 {
             continue;
         }
-        if !peers.iter().any(|peer| here().any(|o| selects(&peer["podSelector"], labels(o).as_ref()))) {
-            let want = join(
-                peers.iter().map(|peer| Kind::plain_selector(&peer["podSelector"]["matchLabels"]).unwrap_or_default()),
-            );
-            let detail = format!(
-                "it guards {} and lets in only pods with {want}, but no such pod exists. All other traffic to them is dropped",
-                super::pods(guarded)
-            );
-            out.push(Finding::new(Warning, me, "lets nobody in", detail));
-        }
+        let peers = arr(p, "/spec/ingress").iter().flat_map(|r| arr(r, "/from"));
+        let want =
+            join(peers.map(|peer| Kind::plain_selector(&peer["podSelector"]["matchLabels"]).unwrap_or_default()));
+        let detail = format!(
+            "it guards {} and lets in only pods with {want}, but no such pod exists. All other traffic to them is dropped",
+            super::pods(cut_off)
+        );
+        out.push(Finding::new(Warning, me, "lets nobody in", detail));
     }
+}
+
+/// Only what can be judged from the policy's own namespace: plain pod selectors.
+fn lets_nobody_in(s: &Snapshot, policy: &Value) -> bool {
+    let ns = st(policy, "/metadata/namespace");
+    let fits = |selector: &Value, labels: Option<&Value>| labels.is_some() && selects(selector, labels);
+    let exists = |peer: &Value| {
+        let wanted = &peer["podSelector"];
+        // A workload counts too, since its pods may come and go.
+        s.here("Pod", ns).iter().any(|o| !is_done(o) && fits(wanted, at(o, "/metadata/labels")))
+            || ["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"].iter().any(|kind| {
+                let path = match *kind {
+                    "CronJob" => "/spec/jobTemplate/spec/template/metadata/labels",
+                    _ => "/spec/template/metadata/labels",
+                };
+                s.here(kind, ns).iter().any(|w| fits(wanted, at(w, path)))
+            })
+    };
+    arr(policy, "/spec/ingress").iter().all(|rule| {
+        let from = arr(rule, "/from");
+        let local = |p: &Value| p.get("podSelector").is_some() && p.get("namespaceSelector").is_none();
+        !from.is_empty() && from.iter().all(|peer| local(peer) && !exists(peer))
+    })
 }
 
 fn autoscalers(s: &Snapshot, out: &mut Vec<Finding>) {

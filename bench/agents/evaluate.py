@@ -21,7 +21,7 @@ from scenarios import CASES
 
 TASK = ("Find the root cause and say how to fix it. Investigate with your tools; you cannot change the cluster. "
         "Name the exact objects and values involved. Answer in at most three sentences.")
-# Apps that really are broken; the last two are service problems without a failing pod.
+# Everything but the healthy one.
 BROKEN = [c["ns"] for c in CASES if c["ns"] != "inventory"]
 TRIAGE = dict(ns="*", triage=True, ask="Something is wrong with several applications in this cluster.",
               task="List every application that has a problem, one line each: `namespace: cause`. "

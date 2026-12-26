@@ -47,7 +47,7 @@ def probe(port):
     return {"httpGet": {"path": "/healthz", "port": port}, "periodSeconds": 3, "failureThreshold": 2}
 
 
-GONE = ["not exist", r"no \w+ named", "missing", "doesn.t exist", r"no (such )?([`'\w-]+ )?service", "not found", "nonexistent", "non-existent"]
+GONE = ["not exist", "n.t found", r"no `?[\w-]+`? object", r"no \w+ named", "missing", "doesn.t exist", r"no (such )?([`'\w-]+ )?service", "not found", "nonexistent", "non-existent"]
 
 CASES = [
     dict(ns="orders", ask="Customers can't place orders: the 'orders-api' app in namespace 'orders' is down.",
@@ -69,7 +69,7 @@ CASES = [
          facts=[["selector", "label"], ["app[=: ]+[\"'`]?web-frontend", "web-frontend"]],
          objects=[server("web", replicas=2), service("web", app="web-frontend"), ingress("web", "web", "shop.example.com")]),
     dict(ns="reports", ask="The 'report-builder' app in namespace 'reports' doesn't come up.",
-         facts=[["report-settings"], ["configmap", "config map"], ["not found", "missing", "doesn.t exist", "does not exist"]],
+         facts=[["report-settings"], ["configmap", "config map"], GONE],
          objects=[deploy("report-builder", BUSYBOX, "sleep 100000", envFrom=[{"configMapRef": {"name": "report-settings"}}])]),
     dict(ns="payments", ask="Requests to the 'payments' service in namespace 'payments' fail.",
          facts=[["readiness", "probe"], ["9090"], ["8080"]],
@@ -88,6 +88,12 @@ CASES = [
                    "spec": {"storageClassName": "fast-ssd", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}},
                   deploy("file-store", BUSYBOX, "sleep 100000", volumeMounts=[{"name": "data", "mountPath": "/data"}],
                          pod={"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "file-store"}}]})]),
+    dict(ns="profiles", ask="We deployed a new version of the 'profiles' app in namespace 'profiles', but nothing changed. It still works.",
+         facts=[["quota"], ["profiles-limit", "exceed", "memory"]],
+         objects=[{"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "profiles-limit"},
+                   "spec": {"hard": {"requests.memory": "100Mi"}}},
+                  server("profiles", resources={"requests": {"memory": "64Mi"}}), service("profiles")],
+         then=[server("profiles", resources={"requests": {"memory": "64Mi"}}, env=[{"name": "VERSION", "value": "2"}])]),
 
     # Held out.
     dict(ns="notify", held_out=True, ask="The 'mailer' app in namespace 'notify' has no pods at all.",

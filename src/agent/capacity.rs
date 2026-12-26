@@ -2,7 +2,7 @@
 
 use super::{
     findings::{is_done, is_ready},
-    snapshot::{Ref, Snapshot, arr, list, st},
+    snapshot::{Ref, Scope, Snapshot, arr, check_namespace, list, st},
 };
 use crate::k8s::usage;
 use kube::Client;
@@ -48,8 +48,10 @@ fn gib(mib: u64) -> String {
 
 #[derive(Serialize)]
 pub struct Capacity {
-    total: Room,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<Room>,
     /// The fullest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     nodes: Vec<Node>,
     #[serde(skip_serializing_if = "Option::is_none")]
     more_nodes: Option<usize>,
@@ -92,25 +94,37 @@ fn room(have: Amount, asked: Amount, used: Option<Amount>) -> Room {
     }
 }
 
-/// What the scheduler reserves: containers and sidecars together, or one large init container.
+/// What the scheduler reserves. Sidecars start in order with the init containers, and stay.
 fn requested(pod: &Value) -> Amount {
     let read = |c: &Value| Amount::read(&c["resources"]["requests"]);
-    let mut sum = Amount::default();
-    arr(pod, "/spec/containers").iter().for_each(|c| sum.add(read(c)));
+    let mut stay = Amount::default();
     let mut peak = Amount::default();
     for c in arr(pod, "/spec/initContainers") {
-        match st(c, "/restartPolicy") {
-            "Always" => sum.add(read(c)),
-            _ => peak = peak.max(read(c)),
+        let mut now = stay;
+        now.add(read(c));
+        peak = peak.max(now);
+        if st(c, "/restartPolicy") == "Always" {
+            stay = now;
         }
     }
-    sum.max(peak)
+    arr(pod, "/spec/containers").iter().for_each(|c| stay.add(read(c)));
+    let mut all = stay.max(peak);
+    // A request for the whole pod replaces those of its containers.
+    let whole = read(&pod["spec"]);
+    if whole.cpu > 0 {
+        all.cpu = whole.cpu;
+    }
+    if whole.mem > 0 {
+        all.mem = whole.mem;
+    }
+    all.add(Amount::read(&pod["spec"]["overhead"]));
+    all
 }
 
 type Usage = HashMap<(String, String), Vec<(String, Amount)>>;
 
 async fn metrics(client: &Client, kind: &str, plural: &str, ns: Option<&str>) -> Result<Usage, String> {
-    let items = list(client, kind, "/apis/metrics.k8s.io/v1beta1", plural, ns, None).await?;
+    let items = list(client, kind, "/apis/metrics.k8s.io/v1beta1", plural, ns, None, |_| {}).await?;
     let one = |i: &Value| {
         let mut all: Vec<_> =
             arr(i, "/containers").iter().map(|c| (st(c, "/name").into(), Amount::read(&c["usage"]))).collect();
@@ -123,17 +137,30 @@ async fn metrics(client: &Client, kind: &str, plural: &str, ns: Option<&str>) ->
 }
 
 pub async fn capacity(client: &Client, ns: Option<&str>) -> Result<Capacity, String> {
+    if let Some(ns) = ns {
+        check_namespace(ns)?;
+    }
     // Nodes are shared, so their pods are read everywhere even if one namespace is asked for.
     let reads = futures::join!(
-        Snapshot::read(client, None, false),
+        Snapshot::read(client, None, Scope::Room),
         metrics(client, "NodeMetrics", "nodes", None),
         metrics(client, "PodMetrics", "pods", ns)
     );
-    let (s, node_usage, pod_usage) = reads;
-    if !s.knows("Pod") {
-        return Err(s.missing.join("; "));
+    let (mut s, node_usage, pod_usage) = reads;
+    let everywhere = s.knows("Pod");
+    if !everywhere {
+        let Some(ns) = ns else { return Err(super::no_pods(&s)) };
+        s = Snapshot::read(client, Some(ns), Scope::Room).await;
+        if !s.knows("Pod") {
+            return Err(super::no_pods(&s));
+        }
     }
     let mut c = build(&s, node_usage.as_ref().ok(), pod_usage.as_ref().ok(), ns);
+    if !everywhere {
+        // Pods of others are out of sight, so nodes would look emptier than they are.
+        (c.total, c.nodes, c.more_nodes) = (None, vec![], None);
+        c.notes.push("You may not see pods of other namespaces, so the room on nodes is unknown".into());
+    }
     if node_usage.is_err() || pod_usage.is_err() {
         c.notes.push("metrics-server gives no usage here, so this only knows what pods request".into());
     }
@@ -228,7 +255,7 @@ fn build(s: &Snapshot, node_usage: Option<&Usage>, pod_usage: Option<&Usage>, ns
     };
     let Room { cpu, memory } = room(total, asked, node_usage.map(|_| used));
     Capacity {
-        total: Room { cpu, memory },
+        total: (!s.all("Node").is_empty()).then_some(Room { cpu, memory }),
         nodes: nodes.into_iter().take(MAX).map(|(_, n)| n).collect(),
         more_nodes: (more > 0).then_some(more),
         notes: if fat.is_empty() {
@@ -263,7 +290,7 @@ mod tests {
         let key = |n: &str| ("a".to_string(), n.to_string());
         let usage = HashMap::from([(key("fat"), used(100, 90)), (key("tight"), used(90, 95))]);
         let c = build(&s, None, Some(&usage), None);
-        assert_eq!(c.total.cpu, "4.0 cores, 52% requested");
+        assert_eq!(c.total.unwrap().cpu, "4.0 cores, 52% requested");
         assert_eq!(c.oversized, ["Pod a/fat (1 pod): requests 2.0 cores, uses 0.1"]);
         assert_eq!(c.near_memory_limit, ["Pod a/tight, container 'c': 95% of 100Mi"]);
         assert_eq!(c.without_requests, ["Pod a/bare (1 pod)"]);
@@ -275,7 +302,13 @@ mod tests {
         let c = |cpu: &str| json!({"resources": {"requests": {"cpu": cpu}}});
         let mut sidecar = c("100m");
         sidecar["restartPolicy"] = "Always".into();
-        let pod = json!({"spec": {"containers": [c("1"), c("500m")], "initContainers": [c("4"), sidecar]}});
+        let pod = json!({"spec": {"containers": [c("1"), c("500m")], "initContainers": [c("4"), sidecar.clone()]}});
         assert_eq!(requested(&pod).cpu, 4000);
+        // A sidecar that starts first is still there when the init container runs.
+        let mut pod = json!({"spec": {"containers": [c("1")], "initContainers": [sidecar, c("4")]}});
+        assert_eq!(requested(&pod).cpu, 4100);
+        pod["spec"]["resources"] = json!({"requests": {"cpu": "2"}});
+        pod["spec"]["overhead"] = json!({"cpu": "250m"});
+        assert_eq!(requested(&pod).cpu, 2250);
     }
 }
