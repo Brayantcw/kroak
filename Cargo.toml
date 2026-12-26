@@ -1,6 +1,6 @@
 [package]
 name = "kroak"
-version = "1.1.1-rc.1"
+version = "1.1.1"
 edition = "2024"
 rust-version = "1.95"
 description = "A friendly, fast Kubernetes terminal UI built for big clusters"
