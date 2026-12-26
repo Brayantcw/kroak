@@ -105,6 +105,27 @@ Press `s` for a shell in a pod or container, or on a node. It opens inside kroak
 
 <p align="center"><img src="assets/shell.gif" alt="Opening a shell on a node, looking around, and returning to the list of nodes" width="900"></p>
 
+### Answer scripts and AI agents
+
+The same knowledge without the UI, as short YAML, or JSON with `--json`:
+
+| Command | Answer |
+|---|---|
+| `kroak summary` | What is wrong in the cluster, worst first. Hundreds of pods with one cause are one entry |
+| `kroak why deploy/checkout` | Its problems and those of everything connected, the last change, warnings and error logs |
+| `kroak relations svc/web` | What it uses and what uses it |
+| `kroak capacity` | Room on the nodes, oversized workloads, and containers close to their memory limit |
+
+They look in all namespaces unless you add `-n`. `kroak mcp` serves the same answers to AI agents over the [Model Context Protocol](https://modelcontextprotocol.io). For Claude Code:
+
+```sh
+claude mcp add kroak -- kroak mcp
+```
+
+These commands only read. Values of secrets are never included, and what looks like a credential in logs or settings is hidden, but that can't catch everything. The answers go to the AI you connect, so check that it may see your cluster's logs.
+
+[How it compares](bench/agents/README.md) with a general Kubernetes MCP server.
+
 ### Show which keys work
 
 The two rows at the bottom list the keys you can use right now: what you can do with the selected object, and how to change the view. With `--read-only`, keys that change something disappear. Change any of them with `:keys`.

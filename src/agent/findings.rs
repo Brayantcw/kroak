@@ -2,8 +2,9 @@
 
 use super::{
     age,
-    snapshot::{Ref, Snapshot, arr, condition, matches, num, st, time},
+    snapshot::{Ref, Snapshot, arr, condition, matches, num, selects, st, time},
 };
+use crate::k8s::kinds::Kind;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -239,6 +240,7 @@ pub fn find(s: &Snapshot) -> Vec<Finding> {
     ingresses(s, &mut out);
     claims(s, &mut out);
     autoscalers(s, &mut out);
+    policies(s, &mut out);
     // The worst first, and what takes a service down before what doesn't.
     out.sort_by(|a, b| {
         let key = |f: &Finding| (f.severity, f.takes_down.is_empty());
@@ -514,6 +516,38 @@ fn claims(s: &Snapshot, out: &mut Vec<Finding>) {
         } else if users || phase == "Lost" {
             let event = s.event(&me, &["ProvisioningFailed", "FailedBinding"]);
             out.push(Finding::new(Critical, me, "gets no volume", event.map_or(phase, |e| st(e, "/message"))));
+        }
+    }
+}
+
+/// Policies that let in only pods that don't exist, so nobody gets through.
+fn policies(s: &Snapshot, out: &mut Vec<Finding>) {
+    for p in s.all("NetworkPolicy") {
+        let me = Ref::of(p);
+        let here = || s.all("Pod").iter().filter(|o| st(o, "/metadata/namespace") == me.ns && !is_done(o));
+        let labels = |o: &Value| o.pointer("/metadata/labels").cloned();
+        let guarded = here().filter(|o| selects(&p["spec"]["podSelector"], labels(o).as_ref())).count();
+        let rules = arr(p, "/spec/ingress");
+        // A policy without rules denies on purpose, and other policies can add to it.
+        if guarded == 0 || rules.is_empty() {
+            continue;
+        }
+        // Only what can be judged from this namespace: plain pod selectors.
+        let peers: Vec<&Value> = rules.iter().flat_map(|r| arr(r, "/from")).collect();
+        let open = rules.iter().any(|r| arr(r, "/from").is_empty());
+        let local = |p: &&Value| p.get("podSelector").is_some() && p.get("namespaceSelector").is_none();
+        if open || !peers.iter().all(local) {
+            continue;
+        }
+        if !peers.iter().any(|peer| here().any(|o| selects(&peer["podSelector"], labels(o).as_ref()))) {
+            let want = join(
+                peers.iter().map(|peer| Kind::plain_selector(&peer["podSelector"]["matchLabels"]).unwrap_or_default()),
+            );
+            let detail = format!(
+                "it guards {} and lets in only pods with {want}, but no such pod exists. All other traffic to them is dropped",
+                super::pods(guarded)
+            );
+            out.push(Finding::new(Warning, me, "lets nobody in", detail));
         }
     }
 }

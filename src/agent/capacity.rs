@@ -213,14 +213,14 @@ fn build(s: &Snapshot, node_usage: Option<&Usage>, pod_usage: Option<&Usage>, ns
         if *mem > 0 {
             parts.push(format!("requests {} memory, uses {}", gib(a.mem), gib(u.mem)));
         }
-        format!("{owner} ({pods} pods): {}", parts.join("; "))
+        format!("{owner} ({}): {}", super::pods(**pods as usize), parts.join("; "))
     });
     let mut near: Vec<_> = near.into_iter().collect();
     near.sort_by_key(|(_, (p, _))| std::cmp::Reverse(*p));
     let near = near.into_iter().map(|((o, c), (p, limit))| format!("{o}, container '{c}': {p}% of {limit}Mi"));
-    let count = |m: BTreeMap<Ref, i32>| {
+    let count = |m: BTreeMap<Ref, usize>| {
         let more = m.len().saturating_sub(MAX);
-        let mut all: Vec<String> = m.into_iter().take(MAX).map(|(o, n)| format!("{o} ({n} pods)")).collect();
+        let mut all: Vec<String> = m.into_iter().take(MAX).map(|(o, n)| format!("{o} ({})", super::pods(n))).collect();
         if more > 0 {
             all.push(format!("and {more} more"));
         }
@@ -264,10 +264,10 @@ mod tests {
         let usage = HashMap::from([(key("fat"), used(100, 90)), (key("tight"), used(90, 95))]);
         let c = build(&s, None, Some(&usage), None);
         assert_eq!(c.total.cpu, "4.0 cores, 52% requested");
-        assert_eq!(c.oversized, ["Pod a/fat (1 pods): requests 2.0 cores, uses 0.1"]);
+        assert_eq!(c.oversized, ["Pod a/fat (1 pod): requests 2.0 cores, uses 0.1"]);
         assert_eq!(c.near_memory_limit, ["Pod a/tight, container 'c': 95% of 100Mi"]);
-        assert_eq!(c.without_requests, ["Pod a/bare (1 pods)"]);
-        assert_eq!(c.waiting_for_room, ["Pod a/bare (1 pods)"]);
+        assert_eq!(c.without_requests, ["Pod a/bare (1 pod)"]);
+        assert_eq!(c.waiting_for_room, ["Pod a/bare (1 pod)"]);
     }
 
     #[test]

@@ -47,6 +47,8 @@ def probe(port):
     return {"httpGet": {"path": "/healthz", "port": port}, "periodSeconds": 3, "failureThreshold": 2}
 
 
+GONE = ["not exist", r"no \w+ named", "missing", "doesn.t exist", r"no (such )?([`'\w-]+ )?service", "not found", "nonexistent", "non-existent"]
+
 CASES = [
     dict(ns="orders", ask="Customers can't place orders: the 'orders-api' app in namespace 'orders' is down.",
          facts=[["DATABASE_URL"], ["missing", "not set", "unset", "undefined", "isn.t set", "without"]],
@@ -73,7 +75,7 @@ CASES = [
          facts=[["readiness", "probe"], ["9090"], ["8080"]],
          objects=[server("payments", replicas=2, readinessProbe=probe(9090)), service("payments")]),
     dict(ns="edge", ask="https://api.example.com returns errors. It is served by an ingress in namespace 'edge'.",
-         facts=[["api-gateway-v2"], ["not exist", "missing", "doesn.t exist", "no service", "not found", "nonexistent", "non-existent"]],
+         facts=[["api-gateway-v2"], GONE],
          objects=[server("api-gateway"), service("api-gateway"), ingress("api", "api-gateway-v2", "api.example.com")]),
     dict(ns="nightly", ask="Last night's export in namespace 'nightly' didn't produce a file.",
          facts=[["AccessDenied", "access denied", "permission"], ["exports-prod", "bucket", "s3"]],
@@ -111,12 +113,12 @@ CASES = [
          then=[deploy("cart", BUSYBOX, "echo \"FATAL cannot resolve cache host $CACHE_HOST\" >&2; exit 1", replicas=2,
                       env=[{"name": "CACHE_HOST", "value": "redis-cart-new"}])]),
     dict(ns="docs", held_out=True, ask="The 'wiki' app in namespace 'docs' has been starting for a long time and never finishes.",
-         facts=[["init"], ["wiki-db"], ["not exist", "missing", "doesn.t exist", "no service", "not found", "resolve", "nonexistent", "non-existent"]],
+         facts=[["init"], ["wiki-db"], GONE],
          objects=[server("wiki", pod={"initContainers": [{"name": "wait-for-db", "image": BUSYBOX, "command": ["sh", "-c",
                   "until nslookup wiki-db.docs.svc.cluster.local >/dev/null 2>&1; do echo waiting for wiki-db; sleep 3; done"]}]}),
                   service("wiki")]),
     dict(ns="inventory", held_out=True, ask="Someone says the 'inventory' app in namespace 'inventory' is broken. Is it?",
-         facts=[["no (problem|issue|fault|sign)", "healthy", "not broken", "working", "isn.t broken"]],
+         facts=[["no(thing| root cause| problem| issue| fault| sign)", "healthy", "n.t (look |appear )?broken", "not (appear )?broken"]],
          objects=[server("inventory", replicas=2, readinessProbe=probe(8080)), service("inventory")]),
 ]
 

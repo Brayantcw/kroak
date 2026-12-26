@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, fmt};
 
 /// Kind, API path, plural, and whether it lives in a namespace.
-const LISTS: [(&str, &str, &str, bool); 16] = [
+const LISTS: [(&str, &str, &str, bool); 15] = [
     ("Node", "/api/v1", "nodes", false),
     ("Pod", "/api/v1", "pods", true),
     ("Deployment", "/apis/apps/v1", "deployments", true),
@@ -20,10 +20,9 @@ const LISTS: [(&str, &str, &str, bool); 16] = [
     ("StorageClass", "/apis/storage.k8s.io/v1", "storageclasses", false),
     ("HorizontalPodAutoscaler", "/apis/autoscaling/v2", "horizontalpodautoscalers", true),
     ("Event", "/api/v1", "events", true),
+    ("NetworkPolicy", "/apis/networking.k8s.io/v1", "networkpolicies", true),
     // Only for questions about one object.
     ("ReplicaSet", "/apis/apps/v1", "replicasets", true),
-    ("NetworkPolicy", "/apis/networking.k8s.io/v1", "networkpolicies", true),
-    ("ResourceQuota", "/api/v1", "resourcequotas", true),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -109,7 +108,7 @@ pub struct Snapshot {
 impl Snapshot {
     /// Reads a namespace, or everything. `full` adds what only matters for a single object.
     pub async fn read(client: &Client, ns: Option<&str>, full: bool) -> Self {
-        let lists = &LISTS[..if full { LISTS.len() } else { LISTS.len() - 3 }];
+        let lists = &LISTS[..if full { LISTS.len() } else { LISTS.len() - 1 }];
         let results = futures::future::join_all(lists.iter().map(|&(kind, api, plural, namespaced)| async move {
             let fields = (kind == "Event").then_some("type=Warning");
             (kind, plural, list(client, kind, api, plural, ns.filter(|_| namespaced), fields).await)
@@ -169,6 +168,8 @@ impl Snapshot {
                 let job = Ref::new("Job", ns, name);
                 self.get(&job).map_or(job, |j| self.job_owner(j))
             }
+            // Static pods belong to their node, which says nothing about what they are.
+            "Node" => Ref::of(pod),
             _ => Ref::new(kind, ns, name),
         }
     }

@@ -77,6 +77,11 @@ fn render<T: Serialize>(answer: &T, json: bool) -> Result<String, String> {
     }
 }
 
+/// `1 pod`, `2 pods`
+fn pods(n: usize) -> String {
+    format!("{n} pod{}", if n == 1 { "" } else { "s" })
+}
+
 fn age(then: i64, now: i64) -> String {
     let mut out = String::new();
     write_age(&mut out, then, now);
@@ -92,8 +97,7 @@ struct Summary {
     problems: Vec<Finding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     more_problems: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'static str>,
+    note: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     could_not_check: Vec<String>,
 }
@@ -113,9 +117,11 @@ async fn summary(client: &Client, context: &str, ns: Option<&str>) -> Result<Sum
         namespace: ns.unwrap_or("all").into(),
         nodes: format!("{} of {} ready", s.all("Node").iter().filter(ready).count(), s.all("Node").len()),
         pods: format!("{} of {} ready", running.iter().filter(|p| findings::is_ready(p)).count(), running.len()),
-        note: problems
-            .is_empty()
-            .then_some("No problems found. This looks at Kubernetes objects, not inside applications"),
+        note: if problems.is_empty() {
+            "No problems found. This looks at Kubernetes objects, not inside applications"
+        } else {
+            "Ask `why` about an object for its logs and last change. Applications that run but fail inside are not listed"
+        },
         problems,
         more_problems: (!more.is_empty()).then(|| {
             format!(

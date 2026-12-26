@@ -105,6 +105,27 @@ fn services_and_ingresses() {
 }
 
 #[test]
+fn static_pods_stand_for_themselves() {
+    let mut p = pod("etcd", 1, false, crashed("Error"));
+    p["metadata"]["ownerReferences"] = json!([{"kind": "Node", "name": "n1"}]);
+    assert_eq!(found(vec![p]), ["Pod a/etcd-h1-1 keeps crashing"]);
+}
+
+#[test]
+fn a_policy_that_lets_nobody_in() {
+    let policy = |name: &str, from: Value| {
+        json!({"kind": "NetworkPolicy", "metadata": {"name": name, "namespace": "a"},
+        "spec": {"podSelector": {"matchLabels": {"app": "api"}}, "ingress": [{"from": from}]}})
+    };
+    let pods = |app: &str| json!([{"podSelector": {"matchLabels": {"app": app}}}]);
+    let mut all = vec![pod("api", 1, true, running()), pod("web", 1, true, running())];
+    all.push(policy("fine", pods("web")));
+    all.push(policy("elsewhere", json!([{"podSelector": {"matchLabels": {"app": "x"}}, "namespaceSelector": {}}])));
+    all.push(policy("closed", pods("gone")));
+    assert_eq!(found(all), ["NetworkPolicy a/closed lets nobody in"]);
+}
+
+#[test]
 fn refused_pods_and_missing_storage_class() {
     let mut d = deployment("web", 2, 0);
     d["status"]["conditions"] = json!([{"type": "ReplicaFailure", "status": "True", "message": "exceeded quota: q"}]);

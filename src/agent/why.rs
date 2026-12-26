@@ -164,6 +164,7 @@ fn connect<'a>(s: &'a Snapshot, me: &Ref, object: &Value) -> Connected<'a> {
             refs.insert(Ref::of(ing));
         }
     }
+    refs.extend(guards(s, &pods).map(Ref::of));
     refs.extend(services.into_iter().map(|n| Ref::new("Service", &me.ns, n)));
     for h in here("HorizontalPodAutoscaler") {
         let t = &h["spec"]["scaleTargetRef"];
@@ -399,6 +400,14 @@ fn last_change(s: &Snapshot, deployment: &Value) -> Option<Change> {
     Some(Change { when, changed })
 }
 
+/// Network policies that apply to any of these pods.
+fn guards<'a>(s: &'a Snapshot, pods: &'a [&Value]) -> impl Iterator<Item = &'a Value> {
+    s.all("NetworkPolicy").iter().filter(|p| {
+        let mut here = pods.iter().filter(|pod| pod["metadata"]["namespace"] == p["metadata"]["namespace"]);
+        here.any(|pod| selects(&p["spec"]["podSelector"], pod.pointer("/metadata/labels")))
+    })
+}
+
 fn policies(s: &Snapshot, c: &Connected) -> Vec<String> {
     let peers = |rules: &[Value], side: &str| {
         let text = |r: &Value| {
@@ -410,8 +419,6 @@ fn policies(s: &Snapshot, c: &Connected) -> Vec<String> {
         let all: Vec<_> = rules.iter().map(text).collect();
         if all.is_empty() { "nothing".into() } else { all.join("; ") }
     };
-    let applies =
-        |p: &&Value| c.pods.iter().any(|pod| selects(&p["spec"]["podSelector"], pod.pointer("/metadata/labels")));
     let line = |p: &Value| {
         let has = |t: &str| arr(p, "/spec/policyTypes").iter().any(|v| v == t);
         let mut text = format!("{}:", st(p, "/metadata/name"));
@@ -423,7 +430,7 @@ fn policies(s: &Snapshot, c: &Connected) -> Vec<String> {
         }
         text
     };
-    s.all("NetworkPolicy").iter().filter(applies).take(10).map(line).collect()
+    guards(s, &c.pods).take(10).map(line).collect()
 }
 
 fn peer(p: &Value) -> String {
