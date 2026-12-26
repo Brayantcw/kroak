@@ -5,7 +5,7 @@ use crate::{
     k8s::logs::{Line, LogEvent, Target},
     store::Filter,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use tokio::task::JoinHandle;
 
 const MAX_LINES: usize = 200_000;
@@ -13,8 +13,16 @@ const MAX_BYTES: usize = 64 << 20;
 /// How far back a late line may be placed.
 const REORDER: usize = 20_000;
 
+pub struct Source {
+    pub pod: String,
+    pub container: String,
+    retained: usize,
+    finished: bool,
+}
+
 #[derive(Default)]
 pub struct Buffer {
+    pub sources: HashMap<u64, Source>,
     lines: VecDeque<Line>,
     /// Sequence number of `lines[0]`.
     first: u64,
@@ -25,11 +33,25 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    fn finish(&mut self, id: u64) {
+        if let Some(source) = self.sources.get_mut(&id) {
+            source.finished = true;
+            if source.retained == 0 {
+                self.sources.remove(&id);
+            }
+        }
+    }
+
     /// Adds lines and returns how many visible ones were dropped to make room.
     fn push(&mut self, mut batch: Vec<Line>) -> usize {
         batch.sort_by_key(|l| l.time);
         let Some(earliest) = batch.first().map(|l| l.time) else { return 0 };
-        self.bytes += batch.iter().map(|l| l.text.len()).sum::<usize>();
+        for line in &batch {
+            self.bytes += line.text.len();
+            if let Some(source) = self.sources.get_mut(&line.source) {
+                source.retained += 1;
+            }
+        }
         let len = self.lines.len();
         let newer = self.lines.iter().rev().take(REORDER).take_while(|l| l.time > earliest).count();
         let start = len - newer;
@@ -54,6 +76,12 @@ impl Buffer {
         while self.lines.len() > max_lines || self.bytes > max_bytes {
             let Some(l) = self.lines.pop_front() else { break };
             self.bytes -= l.text.len();
+            if let Some(source) = self.sources.get_mut(&l.source) {
+                source.retained -= 1;
+                if source.finished && source.retained == 0 {
+                    self.sources.remove(&l.source);
+                }
+            }
             self.first += 1;
         }
         while self.hits.front().is_some_and(|s| *s < self.first) {
@@ -109,8 +137,6 @@ pub struct LogView {
     pub title: String,
     pub target: Target,
     pub buffer: Buffer,
-    /// Pod and container of each source.
-    pub sources: Vec<(String, String)>,
     pub note: Option<String>,
     pub filter: String,
     /// Stick to the newest line.
@@ -137,7 +163,6 @@ impl LogView {
             target,
             task,
             buffer: Buffer::default(),
-            sources: vec![],
             note: None,
             filter: String::new(),
             follow: true,
@@ -150,7 +175,10 @@ impl LogView {
 
     pub fn on_event(&mut self, e: LogEvent) {
         match e {
-            LogEvent::Source { pod, container } => self.sources.push((pod, container)),
+            LogEvent::Source { id, pod, container } => {
+                self.buffer.sources.insert(id, Source { pod, container, retained: 0, finished: false });
+            }
+            LogEvent::Finished(id) => self.buffer.finish(id),
             LogEvent::Lines(lines) => {
                 let dropped = self.buffer.push(lines);
                 // Keep the same lines on screen while reading history.
@@ -194,6 +222,26 @@ mod tests {
         assert_eq!(shown(&b), ["a1", "a3", "a5", "a6"]);
         b.set_filter("");
         assert_eq!(shown(&b), ["a1", "b2", "a3", "a5", "a6"]);
+    }
+
+    #[test]
+    fn labels_live_until_both_stream_and_history_are_gone() {
+        let mut b = Buffer::default();
+        for id in 0..3 {
+            b.sources
+                .insert(id, Source { pod: id.to_string(), container: "main".into(), retained: 0, finished: false });
+        }
+        b.push(vec![line(1, "old"), Line { source: 1, ..line(3, "new") }, line(2, "middle")]);
+        b.finish(0);
+        b.finish(2);
+        b.set_filter("new");
+        b.evict(2, MAX_BYTES);
+        assert_eq!(b.sources.len(), 2);
+        assert_eq!(b.sources[&0].pod, "0");
+        b.evict(0, MAX_BYTES);
+        assert_eq!(b.sources.len(), 1);
+        b.finish(1);
+        assert!(b.sources.is_empty());
     }
 
     #[test]

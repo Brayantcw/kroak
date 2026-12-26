@@ -5,10 +5,14 @@ use super::{
     findings::{self, Finding, Trouble},
     redact::{self, cut},
     resolve,
-    snapshot::{Ref, Scope, Snapshot, arr, at, matches, num, seen, selects, st, time, used_by_pod},
+    snapshot::{Ref, Scope, Snapshot, arr, at, controller, num, seen, st, time, used_by_pod},
     subject_ref,
 };
-use crate::{k8s::kinds::Kind, yaml};
+use crate::{
+    domain::selectors::{matches, selects},
+    k8s::kinds::Kind,
+    yaml,
+};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, Client, api::LogParams};
 use regex_lite::Regex;
@@ -72,7 +76,7 @@ struct Source {
 pub async fn why(client: &Client, target: &str, place: Place<'_>) -> Result<Why, String> {
     let subject = resolve(client, target, place).await?;
     let me = subject_ref(&subject);
-    let mut object = yaml::fetch(client.clone(), &subject).await?;
+    let mut object = yaml::fetch(client.clone(), &subject).await.map_err(|e| e.to_string())?;
     object["kind"] = me.kind.as_str().into();
     // A node has pods of every namespace.
     let s = match (subject.ns.as_str(), subject.kind) {
@@ -121,12 +125,8 @@ fn connect<'a>(s: &'a Snapshot, me: &Ref, object: &Value) -> Connected<'a> {
         }
         _ => here("Pod")
             .filter(|p| {
-                let owns = |kind: &str| {
-                    arr(p, "/metadata/ownerReferences")
-                        .iter()
-                        .any(|o| st(o, "/kind") == kind && st(o, "/name") == me.name)
-                };
-                s.owner(p) == *me || owns(&me.kind)
+                s.owner(p) == *me
+                    || controller(p).is_some_and(|o| st(o, "/kind") == me.kind && st(o, "/name") == me.name)
             })
             .collect(),
     };
@@ -379,7 +379,7 @@ fn last_change(s: &Snapshot, deployment: &Value) -> Option<Change> {
         st(&o["metadata"]["annotations"]["deployment.kubernetes.io/revision"], "").parse::<i64>().unwrap_or(0)
     };
     let uid = st(deployment, "/metadata/uid");
-    let mine = |r: &&Value| arr(r, "/metadata/ownerReferences").iter().any(|o| st(o, "/uid") == uid);
+    let mine = |r: &&Value| controller(r).is_some_and(|o| st(o, "/uid") == uid);
     let mut sets: Vec<&Value> = s.all("ReplicaSet").iter().filter(mine).collect();
     sets.sort_by_key(|r| std::cmp::Reverse(revision(r)));
     let [new, old, ..] = sets[..] else { return None };

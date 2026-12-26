@@ -75,12 +75,12 @@ impl Offer {
 }
 
 /// Looks up which ports `subject` has. `container` limits it to one container of a pod.
-pub async fn offer(client: Client, subject: Subject, container: Option<String>) -> Result<Offer, String> {
+pub async fn offer(client: Client, subject: Subject, container: Option<String>) -> super::error::ResourceResult<Offer> {
     let object = yaml::fetch(client, &subject).await?;
     read_offer(subject, &object, container.as_deref())
 }
 
-pub fn read_offer(subject: Subject, o: &Value, container: Option<&str>) -> Result<Offer, String> {
+pub fn read_offer(subject: Subject, o: &Value, container: Option<&str>) -> super::error::ResourceResult<Offer> {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let number = |v: &Value| v.as_u64().and_then(|n| u16::try_from(n).ok());
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
@@ -111,7 +111,7 @@ pub fn read_offer(subject: Subject, o: &Value, container: Option<&str>) -> Resul
         }
     }
     if pod.is_none() && labels.as_ref().is_none_or(String::is_empty) {
-        return Err(format!("{} has no pod selector", subject.name));
+        return Err(super::error::ResourceError::MissingSelector(subject.name));
     }
     Ok(Offer { subject, ports, pod, labels })
 }
@@ -263,7 +263,7 @@ impl Route {
         };
         // Browsers retry a lot, so the same problem is reported once.
         if let Some(e) = new {
-            let _ = self.tx.send(Msg::Acted(Err(format!("port-forward to {}: {e}", self.title)))).await;
+            let _ = self.tx.send(Msg::ForwardError(format!("port-forward to {}: {e}", self.title))).await;
         }
     }
 
@@ -345,7 +345,10 @@ fn usable(p: &Pod) -> bool {
 
 fn is_ready(p: &Pod) -> bool {
     let conditions = p.status.iter().flat_map(|s| s.conditions.iter().flatten());
-    conditions.into_iter().any(|c| c.type_ == "Ready" && c.status == "True")
+    crate::domain::health::ready(
+        conditions.map(|c| (c.type_.as_str(), c.status.as_str())),
+        p.metadata.deletion_timestamp.is_some(),
+    )
 }
 
 fn named_port(p: &Pod, name: &str) -> Option<u16> {

@@ -91,6 +91,8 @@ Press `Enter` to go deeper: service → pods → containers → logs. Press `Shi
 
 Press `l` on a deployment, service or job to merge the logs of all its pods in time order. New pods and restarts join by themselves. Filter as you type, and pause without losing your place.
 
+Live logs retry temporary connection failures with increasing delays. Before reconnecting, kroak checks that the pod and container run are still the same. Older lines keep their labels even after a pod is replaced.
+
 <p align="center"><img src="assets/logs.png" alt="Merged logs from three checkout pods" width="820"></p>
 
 ### Edit with a safety net
@@ -303,6 +305,7 @@ If a key is already taken or misspelled, kroak says so and keeps the default. `E
 - A shell on a node asks first, since you are root there. Its pod is deleted when you leave, and ends by itself about two minutes after kroak is killed or loses its connection. What is left then is a finished pod that nobody can enter. While it runs, anyone who may open shells in pods of its namespace could use it to become root on the node, so set `node-shell: namespace` to one that few people can use. No shell on a node stays open for more than 8 hours.
 - Port-forwards accept connections from your own computer only.
 - Deleting asks first, and names the context. Namespaces and custom resource definitions need their name typed out.
+- Delete, restart and scale requests include the selected object's UID. From a relation, kroak reads the target's metadata before asking for confirmation, which requires `get` access.
 - Secret values stay hidden in the YAML view until you press `x`. Editing a secret does show its encoded values.
 - If the API server stops answering, kroak says the data may be old instead of showing it as live.
 
@@ -324,6 +327,12 @@ cargo clippy --all-targets
 ```
 
 CI runs both on Linux. The benchmark scripts are in [`bench/`](bench).
+
+Keep Kubernetes accounting, readiness, ownership and selector rules in `src/domain/`, independent of the UI and API clients.
+`src/k8s/` adapts compact watch objects and `src/agent/` adapts snapshots to these rules.
+`src/app/` coordinates input, navigation, watches, sessions and actions; `src/ui/` renders them.
+Use `ResourceResult` for object reads, edits and mutations. Keep the original error until the UI or agent needs a message.
+Agent snapshots discard unused fields page by page. When adding a diagnostic, keep its inputs in the matching projection in `src/agent/snapshot.rs`.
 
 ## License
 

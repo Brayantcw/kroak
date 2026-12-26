@@ -247,8 +247,8 @@ fn title(app: &App) -> Line<'static> {
             let (shown, total) = (l.buffer.len(), l.buffer.total());
             let count = if shown == total { format!(" [{total}]") } else { format!(" [{shown}/{total}]") };
             s.push(count.dim());
-            if l.sources.len() > 1 {
-                s.push(format!(" {} containers", l.sources.len()).dim());
+            if l.buffer.sources.len() > 1 {
+                s.push(format!(" {} containers", l.buffer.sources.len()).dim());
             }
             if l.buffer.dropped() > 0 {
                 s.push(format!(" {} older lines dropped", l.buffer.dropped()).fg(FIREFLY));
@@ -350,7 +350,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
 fn question(f: &mut Frame, app: &App) -> Rect {
     let mut lines = vec![Line::default()];
     let danger = match &app.mode {
-        Mode::Confirm { subject, action, typed } => {
+        Mode::Confirm { subject, action, typed, .. } => {
             let verb = if *action == Action::Delete { "Delete" } else { "Restart all pods of" };
             lines.push(Line::from(vec![format!(" {verb} ").into(), subject.to_string().bold(), " ?".into()]));
             lines.push(Line::from(format!(" in context {}", app.context)).dim());
@@ -369,7 +369,7 @@ fn question(f: &mut Frame, app: &App) -> Rect {
             }
             *action == Action::Delete
         }
-        Mode::Scale(subject, text) => {
+        Mode::Scale(subject, _, text) => {
             lines.push(Line::from(vec![" Scale ".into(), subject.to_string().bold()]));
             lines.push(Line::from(format!(" in context {}", app.context)).dim());
             lines.push(Line::default());
@@ -614,10 +614,13 @@ fn logs(f: &mut Frame, area: Rect, l: &mut LogView) {
         return f.render_widget(text.dim(), area);
     }
     let (width, height) = (area.width as usize, area.height as usize);
-    let one_pod = l.sources.windows(2).all(|w| w[0].0 == w[1].0);
-    let one_name = l.sources.windows(2).all(|w| w[0].1 == w[1].1);
-    let label = |source: u32| {
-        let Some((pod, container)) = l.sources.get(source as usize) else { return String::new() };
+    let sources = &l.buffer.sources;
+    let first = sources.values().next();
+    let one_pod = first.is_none_or(|a| sources.values().all(|b| a.pod == b.pod));
+    let one_name = first.is_none_or(|a| sources.values().all(|b| a.container == b.container));
+    let label = |source: u64| {
+        let Some(s) = sources.get(&source) else { return String::new() };
+        let (pod, container) = (&s.pod, &s.container);
         match (one_pod, one_name) {
             (true, true) => String::new(),
             (true, false) => format!("{container} "),

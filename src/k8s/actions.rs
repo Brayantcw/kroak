@@ -1,10 +1,14 @@
 //! Everything that changes the cluster lives here.
 
-use super::{client::explain, dynamic, kinds::Kind};
+use super::{
+    dynamic,
+    error::{ResourceError, ResourceResult},
+    kinds::Kind,
+};
 use crate::yaml;
 use kube::{
     Client,
-    api::{DeleteParams, Patch, PatchParams, PostParams, PropagationPolicy},
+    api::{DeleteParams, Patch, PatchParams, PostParams, Preconditions, PropagationPolicy},
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -31,25 +35,43 @@ pub enum Action {
     Scale(u32),
 }
 
-pub async fn perform(client: Client, s: Subject, action: Action) -> Result<String, String> {
+pub async fn lookup_uid(client: Client, s: &Subject) -> ResourceResult<String> {
+    dynamic(client, s.kind, &s.ns)
+        .get_metadata(&s.name)
+        .await?
+        .metadata
+        .uid
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| ResourceError::MissingUid(s.clone()))
+}
+
+fn deletion(uid: String) -> DeleteParams {
+    DeleteParams {
+        propagation_policy: Some(PropagationPolicy::Background),
+        preconditions: Some(Preconditions { uid: Some(uid), resource_version: None }),
+        ..Default::default()
+    }
+}
+
+pub async fn perform(client: Client, s: Subject, uid: String, action: Action) -> ResourceResult<String> {
     let api = dynamic(client, s.kind, &s.ns);
     let params = PatchParams { field_manager: Some("kroak".into()), ..Default::default() };
     match action {
         Action::Delete => {
-            let params = DeleteParams { propagation_policy: Some(PropagationPolicy::Background), ..Default::default() };
-            api.delete(&s.name, &params).await.map_err(|e| explain(&e))?;
+            let params = deletion(uid);
+            api.delete(&s.name, &params).await?;
             Ok(format!("Deleting {s}"))
         }
         Action::Restart => {
             let now = jiff::Timestamp::now().to_string();
-            let patch = json!({"spec": {"template": {"metadata": {"annotations":
+            let patch = json!({"metadata":{"uid":uid},"spec": {"template": {"metadata": {"annotations":
                 {"kubectl.kubernetes.io/restartedAt": now}}}}});
-            api.patch(&s.name, &params, &Patch::Merge(patch)).await.map_err(|e| explain(&e))?;
+            api.patch(&s.name, &params, &Patch::Merge(patch)).await?;
             Ok(format!("Restarting {s}"))
         }
         Action::Scale(n) => {
-            let patch = json!({"spec": {"replicas": n}});
-            api.patch_scale(&s.name, &params, &Patch::Merge(patch)).await.map_err(|e| explain(&e))?;
+            let patch = json!({"metadata":{"uid":uid},"spec": {"replicas": n}});
+            api.patch_scale(&s.name, &params, &Patch::Merge(patch)).await?;
             Ok(format!("Scaled {s} to {n}"))
         }
     }
@@ -73,7 +95,7 @@ impl Drop for Edit {
     }
 }
 
-pub async fn begin_edit(client: Client, subject: Subject, id: u64) -> Result<Edit, String> {
+pub async fn begin_edit(client: Client, subject: Subject, id: u64) -> ResourceResult<Edit> {
     let original = yaml::fetch(client, &subject).await?;
     let mut shown = original.clone();
     if let Some(m) = shown["metadata"].as_object_mut() {
@@ -82,7 +104,7 @@ pub async fn begin_edit(client: Client, subject: Subject, id: u64) -> Result<Edi
     let text = yaml::to_text(&shown)?;
     // If our YAML can't represent this object exactly, editing would corrupt it.
     if yaml::parse(&text)? != shown {
-        return Err(format!("{subject} can't be converted to YAML and back safely, so it can't be edited here"));
+        return Err(ResourceError::LossyYaml(subject));
     }
     let dir = std::env::temp_dir().join(format!("kroak-{}-{id}", std::process::id()));
     let write = || -> std::io::Result<PathBuf> {
@@ -93,14 +115,14 @@ pub async fn begin_edit(client: Client, subject: Subject, id: u64) -> Result<Edi
         std::fs::write(&path, &text)?;
         Ok(path)
     };
-    let path = write().map_err(|e| format!("could not write a temporary file: {e}"))?;
+    let path = write().map_err(ResourceError::WriteDraft)?;
     Ok(Edit { subject, original, text, path })
 }
 
 impl Edit {
     /// Reads the draft back. `None` means nothing changed.
-    pub fn read(&self) -> Result<Option<Value>, String> {
-        let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
+    pub fn read(&self) -> ResourceResult<Option<Value>> {
+        let text = std::fs::read_to_string(&self.path).map_err(ResourceError::ReadDraft)?;
         let before = yaml::parse(&self.text)?;
         let after = yaml::parse(&text)?;
         if before == after {
@@ -108,7 +130,7 @@ impl Edit {
         }
         for path in ["/apiVersion", "/kind", "/metadata/name", "/metadata/namespace"] {
             if before.pointer(path) != after.pointer(path) {
-                return Err(format!("{} can't be changed by an edit", path[1..].replace('/', ".")));
+                return Err(ResourceError::ImmutableField(path[1..].replace('/', ".")));
             }
         }
         Ok(Some(after))
@@ -130,28 +152,28 @@ impl EditRequest {
     /// The update names the version that was edited, so the server rejects it if
     /// the object moved on. Status changes constantly, so those alone are retried;
     /// any other difference is someone else's change and is reported.
-    pub async fn send(self, client: Client, mut edited: Value, dry_run: bool) -> Result<String, String> {
+    pub async fn send(self, client: Client, mut edited: Value, dry_run: bool) -> ResourceResult<String> {
         let s = &self.subject;
         let api = dynamic(client, s.kind, &s.ns);
         let params = PostParams { dry_run, field_manager: Some("kroak".into()) };
         let mut version = self.original["metadata"]["resourceVersion"].clone();
         for _ in 0..5 {
             edited["metadata"]["resourceVersion"] = version;
-            let object = serde_json::from_value(edited.clone()).map_err(|e| e.to_string())?;
+            let object = serde_json::from_value(edited.clone())?;
             match api.replace(&s.name, &params, &object).await {
                 Ok(_) => return Ok(format!("Updated {s}")),
                 Err(kube::Error::Api(status)) if status.code == 409 => {
-                    let live = api.get(&s.name).await.map_err(|e| explain(&e))?;
-                    let live = serde_json::to_value(live).map_err(|e| e.to_string())?;
+                    let live = api.get(&s.name).await?;
+                    let live = serde_json::to_value(live)?;
                     if comparable(&live) != comparable(&self.original) {
-                        return Err(format!("{s} was changed by someone else since you opened it. Edit it again"));
+                        return Err(ResourceError::EditConflict(self.subject));
                     }
                     version = live["metadata"]["resourceVersion"].clone();
                 }
-                Err(e) => return Err(explain(&e)),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(format!("{s} is changing too quickly to update; try again"))
+        Err(ResourceError::RetryLimit(self.subject))
     }
 }
 
@@ -174,6 +196,12 @@ fn comparable(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_requires_the_selected_uid_but_allows_status_updates() {
+        let params = serde_json::to_value(deletion("pod-1".into())).unwrap();
+        assert_eq!(params["preconditions"], json!({"uid":"pod-1"}));
+    }
 
     #[test]
     fn only_status_changes_are_ignored() {

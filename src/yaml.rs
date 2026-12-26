@@ -1,15 +1,19 @@
 //! Fetching one object and preparing it for display.
 
-use crate::k8s::{actions::Subject, client::explain, dynamic};
+use crate::k8s::{
+    actions::Subject,
+    dynamic,
+    error::{ResourceError, ResourceResult},
+};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use kube::Client;
 use serde_json::Value;
 
 /// Reads the live object; the table only has a summary of it.
-pub async fn fetch(client: Client, s: &Subject) -> Result<Value, String> {
+pub async fn fetch(client: Client, s: &Subject) -> ResourceResult<Value> {
     let resource = s.kind.resource();
-    let object = dynamic(client, s.kind, &s.ns).get(&s.name).await.map_err(|e| explain(&e))?;
-    let mut value = serde_json::to_value(object).map_err(|e| e.to_string())?;
+    let object = dynamic(client, s.kind, &s.ns).get(&s.name).await?;
+    let mut value = serde_json::to_value(object)?;
     if value.get("kind").is_none_or(Value::is_null) {
         value["kind"] = resource.kind.into();
         value["apiVersion"] = resource.api_version.into();
@@ -17,12 +21,12 @@ pub async fn fetch(client: Client, s: &Subject) -> Result<Value, String> {
     Ok(value)
 }
 
-pub fn to_text(v: &Value) -> Result<String, String> {
-    serde_saphyr::to_string(v).map_err(|e| e.to_string())
+pub fn to_text(v: &Value) -> ResourceResult<String> {
+    serde_saphyr::to_string(v).map_err(|e| ResourceError::RenderYaml(Box::new(e)))
 }
 
-pub fn parse(text: &str) -> Result<Value, String> {
-    serde_saphyr::from_str(text).map_err(|e| e.to_string())
+pub fn parse(text: &str) -> ResourceResult<Value> {
+    serde_saphyr::from_str(text).map_err(|e| ResourceError::ParseYaml(Box::new(e)))
 }
 
 pub fn render(object: &Value, managed_fields: bool, reveal: bool) -> Vec<String> {

@@ -139,7 +139,7 @@ async fn summary(client: &Client, context: &str, ns: Option<&str>) -> Result<Sum
     let mut problems = findings::find(&s);
     let more = problems.split_off(problems.len().min(MAX_PROBLEMS));
     let count = |severity| more.iter().filter(|f| f.severity == severity).count();
-    let ready = |n: &&Value| snapshot::condition(n, "Ready").is_some_and(|c| c.0 == "True");
+    let ready = |n: &&Value| snapshot::ready(n);
     let running: Vec<&Value> = s.all("Pod").iter().filter(|p| !findings::is_done(p)).collect();
     Ok(Summary {
         untrusted: UNTRUSTED,
@@ -183,7 +183,7 @@ struct Relation {
 async fn related(client: &Client, target: &str, place: Place<'_>) -> Result<Related, String> {
     const NAMES: usize = 10;
     let subject = resolve(client, target, place).await?;
-    let found = relations::find(client, &subject).await?;
+    let found = relations::find(client, &subject).await.map_err(|e| e.to_string())?;
     let lines = found.into_iter().map(|(relation, label, link)| async move {
         let Some(l) = link else {
             // The list was denied, so say that instead of leaving a gap.
@@ -280,8 +280,10 @@ async fn resolve(client: &Client, target: &str, place: Place<'_>) -> Result<Subj
     let params = ListParams::default().fields(&format!("metadata.name={name}"));
     let mut denied = vec![];
     let mut found = vec![];
-    let lists = kinds.iter().map(|k| async { (*k, dynamic(client.clone(), *k, ns.unwrap_or("")).list(&params).await) });
-    for (kind, list) in futures::future::join_all(lists).await {
+    // Preserve kind priority and check every namespace of the winning kind.
+    for &kind in &kinds {
+        let api = dynamic(client.clone(), kind, ns.unwrap_or(""));
+        let list = api.list_metadata(&params).await;
         match list {
             Err(e) => denied.push(crate::k8s::client::explain(&e)),
             Ok(l) => found.extend(l.items.into_iter().map(|o| Subject {
@@ -289,6 +291,9 @@ async fn resolve(client: &Client, target: &str, place: Place<'_>) -> Result<Subj
                 ns: o.metadata.namespace.unwrap_or_default(),
                 name: o.metadata.name.unwrap_or_default(),
             })),
+        }
+        if !found.is_empty() {
+            break;
         }
     }
     // A bare name often fits a Deployment and its Service; the kinds above come in order of use.

@@ -84,7 +84,7 @@ fn read(text: &str) -> (Config, Vec<String>) {
     let settings = match yaml::parse(text) {
         Ok(Value::Object(o)) => o,
         Ok(_) => return (config, vec!["it should be a list of settings, like 'keys:'".into()]),
-        Err(e) => return (config, vec![e.lines().next().unwrap_or_default().into()]),
+        Err(e) => return (config, vec![e.to_string().lines().next().unwrap_or_default().into()]),
     };
     for (name, value) in settings {
         match (name.as_str(), value) {

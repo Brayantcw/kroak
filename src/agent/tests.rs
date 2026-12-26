@@ -1,6 +1,6 @@
 use super::{
     findings::{Severity, find},
-    snapshot::{Ref, Snapshot, slim},
+    snapshot::{Ref, Scope, Snapshot, project},
     why::test::offline,
 };
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ fn crashed(reason: &str) -> Value {
 /// `Kind ns/name problem`, for every finding.
 fn found(objects: Vec<Value>) -> Vec<String> {
     let mut slimmed = objects.clone();
-    slimmed.iter_mut().for_each(slim);
+    slimmed.iter_mut().for_each(|o| project(o, Scope::Problems));
     let [full, slim] = [objects, slimmed].map(|o| find(&Snapshot::from_objects(o, NOW)));
     assert_eq!(format!("{full:?}"), format!("{slim:?}"), "a rule reads a field that is dropped");
     full.iter().map(|f| format!("{} {}", f.object, f.problem)).collect()
@@ -160,7 +160,11 @@ fn why_shows_the_change_and_hides_credentials() {
         set("10", "new", "hunter2"),
         policy,
     ];
-    let answer = offline(&Snapshot::from_objects(objects, NOW), &Ref::new("Deployment", "a", "web"));
+    let target = Ref::new("Deployment", "a", "web");
+    let answer = offline(&Snapshot::from_objects(objects.clone(), NOW), &target);
+    let mut projected = objects;
+    projected.iter_mut().for_each(|o| project(o, Scope::Object));
+    assert_eq!(offline(&Snapshot::from_objects(projected, NOW), &target), answer);
     assert_eq!(answer["last_change"]["changed"], json!(["c env HOST: old -> new"]));
     assert_eq!(answer["network_policies"], json!(["deny: allows traffic in only from pods with x=y."]));
     assert_eq!(answer["problems"][0]["problem"], "keeps crashing");
@@ -306,6 +310,20 @@ fn hostile_messages_are_cut() {
 fn event(ns: &str, name: &str) -> Value {
     json!({"kind": "Event", "metadata": {"name": format!("{name}.1"), "namespace": ns, "creationTimestamp": JUST}, "count": 5,
         "reason": "BackOff", "message": "Back-off restarting", "involvedObject": {"kind": "Pod", "namespace": ns, "name": name}})
+}
+
+#[test]
+fn compact_nodes_preserve_diagnostics() {
+    let mut node = json!({"kind":"Node","metadata":{"name":"worker","labels":{"pool":"a"}},
+    "spec":{"unschedulable":true},"status":{"images":[{"names":["example"]}],"conditions":[
+        {"type":"Ready","status":"False","reason":"Unavailable","message":"not responding"},
+        {"type":"MemoryPressure","status":"True","message":"memory low"}
+    ]}});
+    let full = find(&Snapshot::from_objects(vec![node.clone()], NOW));
+    assert_eq!(full.len(), 3);
+    project(&mut node, Scope::Problems);
+    let compact = find(&Snapshot::from_objects(vec![node], NOW));
+    assert_eq!(serde_json::to_value(full).unwrap(), serde_json::to_value(compact).unwrap());
 }
 
 #[test]

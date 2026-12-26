@@ -6,7 +6,7 @@ use crate::{store::write_age, yaml};
 use kube::{Client, api::ListParams};
 use serde_json::Value;
 
-pub async fn describe(client: Client, s: Subject) -> Result<Vec<String>, String> {
+pub async fn describe(client: Client, s: Subject) -> super::error::ResourceResult<Vec<String>> {
     let object = yaml::fetch(client.clone(), &s).await?;
     let uid = object["metadata"]["uid"].as_str().unwrap_or("");
     let params = ListParams::default().fields(&format!("involvedObject.uid={uid}")).limit(200);

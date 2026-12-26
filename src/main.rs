@@ -1,6 +1,7 @@
 mod agent;
 mod app;
 mod config;
+mod domain;
 mod k8s;
 mod keys;
 mod logview;
