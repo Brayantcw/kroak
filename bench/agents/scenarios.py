@@ -5,6 +5,7 @@
 `facts`: every group needs one match (regular expressions, any case) in an answer.
 `held_out` cases were written before kroak's agent commands, and must not be used to improve them.
 """
+import base64
 import json
 import subprocess
 import sys
@@ -16,7 +17,9 @@ SERVER = "registry.k8s.io/e2e-test-images/agnhost:2.53"
 def deploy(name, image=SERVER, command=None, args=None, replicas=1, pod=None, **container):
     c = {"name": "app", "image": image, "imagePullPolicy": "IfNotPresent", **container}
     if command:
-        c["command"] = ["sh", "-c", command]
+        # Encoded, or the pod spec would give away what the logs should tell.
+        script = base64.b64encode(command.encode()).decode()
+        c["command"] = ["sh", "-c", f"echo {script} | base64 -d > /tmp/app; exec sh /tmp/app"]
     if args:
         c["args"] = args
     return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "labels": {"app": name}},
@@ -75,8 +78,8 @@ CASES = [
     dict(ns="nightly", ask="Last night's export in namespace 'nightly' didn't produce a file.",
          facts=[["AccessDenied", "access denied", "permission"], ["exports-prod", "bucket", "s3"]],
          objects=[{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "export"}, "spec": {"backoffLimit": 1, "template": {
-             "spec": {"restartPolicy": "Never", "containers": [{"name": "export", "image": BUSYBOX, "command": ["sh", "-c",
-                 "echo 'collected 18230 rows'; echo 'ERROR upload to s3://exports-prod failed: AccessDenied' >&2; exit 3"]}]}}}}]),
+             "spec": {"restartPolicy": "Never", "containers": [deploy("export", BUSYBOX, "echo 'collected 18230 rows'; echo 'ERROR upload to "
+                 "s3://exports-prod failed: AccessDenied' >&2; exit 3")["spec"]["template"]["spec"]["containers"][0]]}}}}]),
     dict(ns="uploads", ask="The 'file-store' app in namespace 'uploads' has been pending since it was created.",
          facts=[["storage ?class"], ["fast-ssd"]],
          objects=[{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "file-store"},

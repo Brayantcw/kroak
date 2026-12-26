@@ -1,3 +1,4 @@
+mod agent;
 mod app;
 mod config;
 mod k8s;
@@ -40,7 +41,7 @@ const SHELL_FRAME: Duration = Duration::from_millis(8);
 
 /// A fast Kubernetes terminal UI built for big clusters.
 #[derive(Parser)]
-#[command(disable_version_flag = true)]
+#[command(disable_version_flag = true, args_conflicts_with_subcommands = false, subcommand_precedence_over_arg = true)]
 struct Args {
     /// Print the version
     #[arg(short = 'V', long)]
@@ -49,14 +50,14 @@ struct Args {
     #[arg(default_value = "pods")]
     resource: String,
     /// Kubeconfig context (default: the current one)
-    #[arg(long)]
+    #[arg(long, global = true)]
     context: Option<String>,
     /// Kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
-    #[arg(long)]
+    #[arg(long, global = true)]
     kubeconfig: Option<PathBuf>,
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     namespace: Option<String>,
-    #[arg(short = 'A', long, conflicts_with = "namespace")]
+    #[arg(short = 'A', long, global = true, conflicts_with = "namespace")]
     all_namespaces: bool,
     /// Disable everything that changes the cluster
     #[arg(long, alias = "readonly")]
@@ -64,6 +65,8 @@ struct Args {
     /// Time one full listing without the UI, then exit
     #[arg(long, hide = true)]
     probe: bool,
+    #[command(subcommand)]
+    command: Option<agent::Command>,
 }
 
 #[tokio::main]
@@ -82,6 +85,13 @@ async fn main() -> Result<()> {
         None => Kubeconfig::read(),
     }
     .context("could not read the kubeconfig")?;
+
+    if let Some(command) = args.command {
+        let context = args.context.or(kubeconfig.current_context.clone()).context("no context selected")?;
+        let c = k8s::client::connect(kubeconfig, context.clone()).await?;
+        let ns = args.namespace.filter(|_| !args.all_namespaces);
+        return agent::run(c.client, &context, ns, command).await.map_err(anyhow::Error::msg);
+    }
 
     let (msg, msgs) = mpsc::channel(64);
     let (watch, watches) = mpsc::channel(64);
