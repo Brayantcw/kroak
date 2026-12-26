@@ -156,6 +156,14 @@ Or with the install script, which picks the right build and checks it:
 curl -fsSL https://raw.githubusercontent.com/Brayantcw/kroak/main/install.sh | sh
 ```
 
+Builds from versions after 1.0.0 are signed by the GitHub workflow that made them. To check that a downloaded file really comes from this repository, use the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify kroak-*.tar.gz --repo Brayantcw/kroak
+```
+
+The install script compares checksums, but doesn't check this signature.
+
 It installs to `/usr/local/bin` if you can write there, otherwise to `~/.local/bin`. Set `KROAK_DIR` or `KROAK_VERSION` (put them before `sh`) to choose the folder or the version.
 
 There are builds for Apple silicon, Intel and ARM. Linux needs glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12.
@@ -292,7 +300,7 @@ If a key is already taken or misspelled, kroak says so and keeps the default. `E
 ## Safety
 
 - `--read-only` disables everything that changes the cluster, including shells and port-forwards.
-- A shell on a node asks first, since you are root there. Its pod is deleted when you leave, and ends by itself after 8 hours if kroak is killed before it can do that.
+- A shell on a node asks first, since you are root there. Its pod is deleted when you leave, and ends by itself about two minutes after kroak is killed or loses its connection. What is left then is a finished pod that nobody can enter. While it runs, anyone who may open shells in pods of its namespace could use it to become root on the node, so set `node-shell: namespace` to one that few people can use. No shell on a node stays open for more than 8 hours.
 - Port-forwards accept connections from your own computer only.
 - Deleting asks first, and names the context. Namespaces and custom resource definitions need their name typed out.
 - Secret values stay hidden in the YAML view until you press `x`. Editing a secret does show its encoded values.

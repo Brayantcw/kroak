@@ -24,8 +24,16 @@ const BEST_SHELL: &str = "export TERM=xterm-256color; command -v bash >/dev/null
 const MARK: &str = "KROAK_SHELL";
 const HOST_SHELL: &str =
     "export TERM=xterm-256color; cd /root 2>/dev/null; command -v bash >/dev/null 2>&1 && exec bash -l || exec sh -l";
-/// A node pod ends by itself after this, in case we never get to delete it.
+/// The longest a shell on a node can be open.
 const NODE_POD_SECONDS: u32 = 8 * 3600;
+/// Tells a node pod that we are still here.
+const ALIVE: &str = ": > /tmp/kroak-alive";
+const ALIVE_EVERY: Duration = Duration::from_secs(20);
+/// A node pod gives root on its node to anyone who may open shells in it, so it must not
+/// outlive us. This is all it runs: it ends when we have been silent for two minutes.
+/// It needs nothing but a shell, `rm` and `sleep`, as any image can be set.
+const NODE_POD: &str = "n=0; while [ $n -lt 12 ]; do \
+    if [ -e /tmp/kroak-alive ]; then rm -f /tmp/kroak-alive; n=0; else n=$((n+1)); fi; sleep 10; done";
 
 pub enum Place {
     Container { ns: String, pod: String, container: Option<String> },
@@ -195,7 +203,10 @@ async fn on_node(
             let run = async {
                 wait_until_running(&api, &name, id, tx).await?;
                 let enter = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", HOST_SHELL];
-                session(&api, &name, "shell", &enter, input, size, id, tx).await
+                tokio::select! {
+                    r = session(&api, &name, "shell", &enter, input, size, id, tx) => r,
+                    _ = stay_alive(&api, &name) => unreachable!(),
+                }
             };
             tokio::select! { r = run => r, _ = dropped(&mut closed) => Ok(()) }
         }
@@ -209,6 +220,21 @@ async fn on_node(
         }
     }
     Err(format!("could not delete the pod {name}; please delete it yourself"))
+}
+
+/// Keeps a node pod from ending by itself. Never returns.
+async fn stay_alive(api: &Api<Pod>, name: &str) {
+    let params = AttachParams::default().container("shell").stdin(false).stdout(true).stderr(false);
+    loop {
+        let beat = async {
+            if let Ok(process) = api.exec(name, ["sh", "-c", ALIVE], &params).await {
+                let _ = process.join().await;
+            }
+        };
+        // One that fails or hangs is made up for by the next.
+        let _ = timeout(Duration::from_secs(10), beat).await;
+        sleep(ALIVE_EVERY).await;
+    }
 }
 
 fn node_pod(name: &str, node: &str, image: &str) -> serde_json::Value {
@@ -228,7 +254,7 @@ fn node_pod(name: &str, node: &str, image: &str) -> serde_json::Value {
             "containers": [{
                 "name": "shell",
                 "image": image,
-                "command": ["sleep", NODE_POD_SECONDS.to_string()],
+                "command": ["sh", "-c", NODE_POD],
                 "securityContext": {"privileged": true},
             }],
         },
@@ -276,5 +302,25 @@ mod tests {
         assert_eq!(spec.node_name.as_deref(), Some("n1"));
         assert_eq!(spec.active_deadline_seconds, Some(NODE_POD_SECONDS as i64));
         assert_eq!(spec.host_pid, Some(true));
+    }
+
+    /// The script itself, with short sleeps and a file of its own.
+    #[test]
+    fn a_node_pod_ends_when_nobody_is_there() {
+        use std::process::Command;
+        let file = std::env::temp_dir().join(format!("kroak-alive-{}", std::process::id()));
+        let here =
+            |script: &str| script.replace("/tmp/kroak-alive", file.to_str().unwrap()).replace("sleep 10", "sleep 0.1");
+        let mut pod = Command::new("sh").args(["-c", &here(NODE_POD)]).spawn().unwrap();
+        // Twice as long as it would last alone.
+        for _ in 0..12 {
+            assert!(Command::new("sh").args(["-c", &here(ALIVE)]).status().unwrap().success());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(pod.try_wait().unwrap().is_none(), "it ended while we were there");
+        }
+        let alone = std::time::Instant::now();
+        assert!(pod.wait().unwrap().success());
+        assert!(alone.elapsed() > Duration::from_millis(800));
+        assert!(!file.exists());
     }
 }
