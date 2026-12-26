@@ -4,7 +4,8 @@
 //! The structs here list only the fields we display. Serde skips the rest
 //! (env, volumes, managedFields, image lists) without allocating it.
 
-use super::{usage, watch::Watcher};
+use super::watch::Watcher;
+use crate::domain::{health, ownership, quantities, scheduling, selectors::query as labels_to_selector};
 use crate::store::{Cell, Health, Interner, Row};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use kube::{
@@ -387,7 +388,10 @@ part! {
     Selector { match_labels: Labels, match_expressions: Vec<Requirement> }
     Requirement { key: String, operator: String, values: Vec<String> }
     Condition { r#type: String, status: String }
-    PodSpec { node_name: String, containers: Vec<ContainerSpec>, init_containers: Vec<InitContainer> }
+    PodSpec {
+        node_name: String, containers: Vec<ContainerSpec>, init_containers: Vec<InitContainer>,
+        resources: Resources, overhead: Capacity,
+    }
     ContainerSpec { name: String, image: String, ports: Vec<ContainerPort>, resources: Resources }
     Resources { requests: Capacity, limits: Capacity }
     ContainerPort { container_port: u32, protocol: String }
@@ -472,6 +476,8 @@ fn t(s: &mut Interner, v: &str) -> Cell {
 // The interner comes last so the cells can borrow it first.
 fn row(m: &ObjectMeta, health: Health, target: Option<String>, cells: Vec<Cell>, s: &mut Interner) -> Row {
     Row {
+        uid: m.uid.as_deref().map(Into::into),
+        terminal: false,
         ns: s.get(m.namespace.as_deref().unwrap_or("")),
         name: m.name.as_deref().unwrap_or("").into(),
         created: secs(&m.creation_timestamp),
@@ -486,8 +492,11 @@ fn join<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     items.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")
 }
 
-fn labels_to_selector(l: &Labels) -> String {
-    l.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+fn is_ready(conditions: &[Condition], metadata: &ObjectMeta) -> bool {
+    health::ready(
+        conditions.iter().map(|c| (c.r#type.as_str(), c.status.as_str())),
+        metadata.deletion_timestamp.is_some(),
+    )
 }
 
 impl Selector {
@@ -527,7 +536,7 @@ fn namespace(o: &Namespace, s: &mut Interner) -> Row {
 }
 
 fn node(o: &Node, s: &mut Interner) -> Row {
-    let ready = o.status.conditions.iter().any(|c| c.r#type == "Ready" && c.status == "True");
+    let ready = is_ready(&o.status.conditions, &o.metadata);
     let mut status = String::from(if ready { "Ready" } else { "NotReady" });
     if o.spec.unschedulable {
         status += ",SchedulingDisabled";
@@ -551,7 +560,7 @@ fn node(o: &Node, s: &mut Interner) -> Row {
         let labels = o.metadata.labels.as_ref();
         names.iter().find_map(|n| labels?.get(*n)).map_or("", String::as_str)
     };
-    let (cpu, mem) = (usage::cpu(&o.status.allocatable.cpu), usage::memory(&o.status.allocatable.memory));
+    let (cpu, mem) = (quantities::cpu(&o.status.allocatable.cpu), quantities::memory(&o.status.allocatable.memory));
     let cells = vec![
         t(s, &status),
         t(s, &roles),
@@ -590,7 +599,7 @@ fn capacity_type<'a>(label: &impl Fn(&[&str]) -> &'a str) -> &'static str {
 fn pod(o: &Pod, s: &mut Interner) -> Row {
     let (ready, total, status, restarts) = pod_summary(o);
     let health = match status.as_str() {
-        "Running" if ready >= total => Health::Good,
+        "Running" if ready >= total && is_ready(&o.status.conditions, &o.metadata) => Health::Good,
         "Completed" | "Succeeded" => Health::Done,
         "Running" | "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "NotReady" => Health::Warn,
         // Init:0/2 is progress; Init:Error is not.
@@ -605,37 +614,36 @@ fn pod(o: &Pod, s: &mut Interner) -> Row {
         Cell::MemUsed(None),
         Cell::Text(o.status.pod_ip.as_str().into()),
         t(s, &o.spec.node_name),
-        Cell::Cpu(o.reserved(|r| usage::cpu(&r.requests.cpu))),
-        Cell::Mem(o.reserved(|r| usage::memory(&r.requests.memory))),
-        Cell::Mem(o.reserved(|r| usage::memory(&r.limits.memory))),
+        Cell::Cpu(quantities::to_milli(o.reserved(|r| &r.requests.cpu, &o.spec.overhead.cpu))),
+        Cell::Mem(quantities::to_mib(o.reserved(|r| &r.requests.memory, &o.spec.overhead.memory))),
+        Cell::Mem(quantities::to_mib(o.reserved(|r| &r.limits.memory, ""))),
         t(s, &owner(&o.metadata)),
     ];
     let labels = o.metadata.labels.as_ref().map(|l| s.get(&labels_to_selector(l)));
-    Row { labels, ..row(&o.metadata, health, None, cells, s) }
+    Row { labels, terminal: scheduling::terminal(&o.status.phase), ..row(&o.metadata, health, None, cells, s) }
 }
 
 /// The workload a pod belongs to, as `Deployment/web`. Skips the replica set in
 /// between, whose name is the deployment's plus the hash in the pod's label.
 fn owner(m: &ObjectMeta) -> String {
-    let Some(o) = m.owner_references.iter().flatten().find(|o| o.controller == Some(true)) else {
+    let Some(o) = ownership::controller(m.owner_references.as_deref().unwrap_or_default(), |o| o.controller) else {
         return String::new();
     };
     let hash = m.labels.as_ref().and_then(|l| l.get("pod-template-hash"));
-    let deployment = hash.and_then(|h| o.name.strip_suffix(h.as_str())?.strip_suffix('-'));
-    match deployment.filter(|_| o.kind == "ReplicaSet") {
-        Some(name) => format!("Deployment/{name}"),
-        None => format!("{}/{}", o.kind, o.name),
-    }
+    let (kind, name) = ownership::workload(&o.kind, &o.name, hash.map_or("", String::as_str));
+    format!("{kind}/{name}")
 }
 
 impl Pod {
     /// What the scheduler counts: everything that runs together, or the biggest init step.
-    fn reserved(&self, amount: impl Fn(&Resources) -> u32) -> u32 {
-        let (sidecars, steps): (Vec<_>, Vec<_>) =
-            self.spec.init_containers.iter().partition(|c| c.restart_policy == "Always");
-        let main: u32 = self.spec.containers.iter().map(|c| amount(&c.resources)).sum();
-        let beside: u32 = sidecars.iter().map(|c| amount(&c.resources)).sum();
-        steps.iter().map(|c| amount(&c.resources)).max().unwrap_or(0).max(main + beside)
+    fn reserved(&self, amount: impl Fn(&Resources) -> &str, overhead: &str) -> f64 {
+        let amount = |r: &Resources| quantities::quantity(amount(r));
+        scheduling::reserved(
+            self.spec.init_containers.iter().map(|c| (c.restart_policy == "Always", amount(&c.resources))),
+            self.spec.containers.iter().map(|c| amount(&c.resources)),
+            amount(&self.spec.resources),
+            overhead,
+        )
     }
 
     /// Each container's name, restart count, and whether it has ever started.
@@ -998,6 +1006,40 @@ mod tests {
         assert_eq!(*cell("OWNER"), Cell::Text("Deployment/web".into()));
         assert_eq!((cell("CPU/R"), cell("MEM/R")), (&Cell::Cpu(1000), &Cell::Mem(100)));
         assert_eq!(r.labels.as_deref(), Some("app=web,pod-template-hash=5d4f"));
+    }
+
+    #[test]
+    fn running_containers_do_not_override_an_unmet_readiness_gate() {
+        let mut object = json!({"metadata":{"name":"web"}, "spec":{"containers":[{"name":"main"}]},
+            "status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}],
+                "containerStatuses":[{"name":"main","ready":true,"state":{"running":{}}}]}});
+        let health = |value| pod(&serde_json::from_value(value).unwrap(), &mut Interner::default()).health;
+        assert_eq!(health(object.clone()), Health::Warn);
+        object["status"]["conditions"][0]["status"] = json!("True");
+        assert_eq!(health(object), Health::Good);
+    }
+
+    #[test]
+    fn reservations_include_running_sidecars_and_pod_overhead() {
+        let o: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "web", "uid": "pod-1"},
+            "status": {"phase": "Failed"},
+            "spec": {
+                "initContainers": [
+                    {"restartPolicy":"Always", "resources":{"requests":{"cpu":"500m"}}},
+                    {"resources":{"requests":{"cpu":"1"}}}
+                ],
+                "containers": [{"resources":{"requests":{"cpu":"200m","memory":"16Mi"}}}],
+                "resources":{"requests":{"memory":"32Mi"}},
+                "overhead":{"cpu":"50m","memory":"2Mi"}
+            }
+        }))
+        .unwrap();
+        let r = pod(&o, &mut Interner::default());
+        assert!(r.terminal);
+        assert_eq!(r.uid.as_deref(), Some("pod-1"));
+        assert_eq!(r.cells[Kind::Pods.column("CPU/R").unwrap()], Cell::Cpu(1550));
+        assert_eq!(r.cells[Kind::Pods.column("MEM/R").unwrap()], Cell::Mem(34));
     }
 
     #[test]

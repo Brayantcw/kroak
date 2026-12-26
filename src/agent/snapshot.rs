@@ -31,7 +31,7 @@ const PARALLEL: usize = 6;
 /// What an answer needs. A pod takes about 60 KB in memory, so nothing is read for no reason.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scope {
-    /// Whole objects, to explain one of them.
+    /// Includes workload templates and pod references needed by `why`.
     Object,
     /// Only the fields that the rules look at.
     Problems,
@@ -103,27 +103,13 @@ pub fn condition<'a>(o: &'a Value, name: &str) -> Option<(&'a str, &'a str, &'a 
     Some((st(c, "/status"), st(c, "/reason"), st(c, "/message")))
 }
 
-/// Whether plain labels contain everything a plain selector asks for.
-pub fn matches(selector: Option<&Value>, labels: Option<&Value>) -> bool {
-    let Some(want) = selector.and_then(Value::as_object).filter(|s| !s.is_empty()) else { return false };
-    want.iter().all(|(k, v)| labels.and_then(|l| l.get(k)) == Some(v))
+pub fn controller(object: &Value) -> Option<&Value> {
+    crate::domain::ownership::controller(arr(object, "/metadata/ownerReferences"), |o| o["controller"].as_bool())
 }
 
-/// Like `matches`, for `matchLabels` and `matchExpressions`. Empty selects everything.
-pub fn selects(selector: &Value, labels: Option<&Value>) -> bool {
-    let label = |k: &str| labels.and_then(|l| l.get(k)).and_then(Value::as_str);
-    let plain = selector["matchLabels"].as_object().into_iter().flatten().all(|(k, v)| label(k) == v.as_str());
-    plain
-        && arr(selector, "/matchExpressions").iter().all(|e| {
-            let have = label(st(e, "/key"));
-            let listed = have.is_some_and(|h| arr(e, "/values").iter().any(|v| v == h));
-            match st(e, "/operator") {
-                "In" => listed,
-                "NotIn" => !listed,
-                "Exists" => have.is_some(),
-                _ => have.is_none(),
-            }
-        })
+pub fn ready(object: &Value) -> bool {
+    let conditions = arr(object, "/status/conditions").iter().map(|c| (st(c, "/type"), st(c, "/status")));
+    crate::domain::health::ready(conditions, !st(object, "/metadata/deletionTimestamp").is_empty())
 }
 
 #[derive(Default)]
@@ -144,8 +130,13 @@ impl Snapshot {
                 ("Pod", Scope::Room) => Some("status.phase!=Succeeded,status.phase!=Failed"),
                 _ => None,
             };
-            let keep = if scope == Scope::Object { |_: &mut Value| {} } else { slim };
-            (kind, plural, list(client, kind, api, plural, ns.filter(|_| namespaced), fields, keep).await)
+            let items = list(client, api, plural, ns.filter(|_| namespaced), fields, |mut o| {
+                o["kind"] = json!(kind);
+                project(&mut o, scope);
+                o
+            })
+            .await;
+            (kind, plural, items)
         };
         // Collected first, or the compiler can't tell that the future may move between threads.
         let reads: Vec<_> = LISTS.into_iter().filter(|l| scope.needs(l.0)).map(read).collect();
@@ -196,22 +187,19 @@ impl Snapshot {
 
     /// False if the list could not be read, so nothing may be concluded from what isn't there.
     pub fn knows(&self, kind: &str) -> bool {
-        cfg!(test) || self.lists.contains_key(kind)
+        self.lists.contains_key(kind)
     }
 
     /// The workload a pod belongs to: a Deployment and not its ReplicaSet, a CronJob and not its Job.
     pub fn owner(&self, pod: &Value) -> Ref {
         let ns = st(pod, "/metadata/namespace");
-        let Some(o) = arr(pod, "/metadata/ownerReferences").first() else { return Ref::of(pod) };
-        let (kind, name) = (st(o, "/kind"), st(o, "/name"));
+        let Some(o) = controller(pod) else { return Ref::of(pod) };
+        let (kind, name) = crate::domain::ownership::workload(
+            st(o, "/kind"),
+            st(o, "/name"),
+            st(pod, "/metadata/labels/pod-template-hash"),
+        );
         match kind {
-            "ReplicaSet" => {
-                let hash = st(pod, "/metadata/labels/pod-template-hash");
-                match name.strip_suffix(hash).and_then(|n| n.strip_suffix('-')) {
-                    Some(deployment) if !hash.is_empty() => Ref::new("Deployment", ns, deployment),
-                    _ => Ref::new(kind, ns, name),
-                }
-            }
             "Job" => {
                 let job = Ref::new("Job", ns, name);
                 self.get(&job).map_or(job, |j| self.job_owner(j))
@@ -228,7 +216,7 @@ impl Snapshot {
     }
 
     pub fn job_owner(&self, job: &Value) -> Ref {
-        match arr(job, "/metadata/ownerReferences").first() {
+        match controller(job) {
             Some(o) if st(o, "/kind") == "CronJob" => {
                 Ref::new("CronJob", st(job, "/metadata/namespace"), st(o, "/name"))
             }
@@ -257,16 +245,66 @@ fn key(o: &Value) -> (&str, &str) {
     (st(o, "/metadata/namespace"), st(o, "/metadata/name"))
 }
 
-/// Drops fields that no rule reads. They are most of an object.
-pub fn slim(o: &mut Value) {
+fn keep(v: &mut Value, fields: &[&str]) {
+    if let Some(m) = v.as_object_mut() {
+        m.retain(|key, _| fields.contains(&key.as_str()));
+    }
+}
+
+fn room(o: &mut Value) {
+    match st(o, "/kind") {
+        "Node" => {
+            keep(o, &["kind", "metadata", "status"]);
+            keep(&mut o["metadata"], &["name"]);
+            keep(&mut o["status"], &["allocatable"]);
+        }
+        "Job" => {
+            keep(o, &["kind", "metadata"]);
+            keep(&mut o["metadata"], &["name", "namespace", "ownerReferences"]);
+        }
+        "Pod" => {
+            keep(&mut o["metadata"], &["name", "namespace", "ownerReferences", "labels", "deletionTimestamp"]);
+            if let Some(labels) = o["metadata"].get_mut("labels") {
+                keep(labels, &["pod-template-hash"]);
+            }
+            keep(&mut o["status"], &["phase", "conditions"]);
+            if let Some(conditions) = o.pointer_mut("/status/conditions").and_then(Value::as_array_mut) {
+                conditions.retain(|c| c["type"] == "Ready");
+            }
+            keep(&mut o["spec"], &["nodeName", "resources", "overhead", "containers", "initContainers"]);
+            for path in ["/spec/containers", "/spec/initContainers"] {
+                for c in o.pointer_mut(path).and_then(Value::as_array_mut).into_iter().flatten() {
+                    keep(c, &["name", "resources", "restartPolicy"]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Project each item before requesting the next page.
+pub(super) fn project(o: &mut Value, scope: Scope) {
     fn drop(v: Option<&mut Value>, keys: &[&str]) {
         if let Some(m) = v.and_then(Value::as_object_mut) {
             keys.iter().for_each(|k| std::mem::drop(m.remove(*k)));
         }
     }
-    drop(o.get_mut("metadata"), &["annotations", "uid", "resourceVersion", "generateName"]);
-    drop(o.pointer_mut("/spec/template"), &["spec"]);
-    drop(o.pointer_mut("/spec/jobTemplate/spec/template"), &["spec"]);
+    if scope == Scope::Room {
+        return room(o);
+    }
+    if o["kind"] == "Node" {
+        keep(&mut o["metadata"], &["name", "deletionTimestamp"]);
+        keep(&mut o["spec"], &["unschedulable"]);
+        keep(&mut o["status"], &["conditions"]);
+        return;
+    }
+    drop(o.get_mut("metadata"), &["managedFields", "resourceVersion", "generateName"]);
+    drop(o.get_mut("status"), &["images"]);
+    if scope == Scope::Problems {
+        drop(o.get_mut("metadata"), &["annotations", "uid"]);
+        drop(o.pointer_mut("/spec/template"), &["spec"]);
+        drop(o.pointer_mut("/spec/jobTemplate/spec/template"), &["spec"]);
+    }
     if o["kind"] != "Pod" {
         return;
     }
@@ -296,12 +334,28 @@ pub fn slim(o: &mut Value) {
     ];
     drop(o.get_mut("spec"), &SPEC);
     drop(o.get_mut("status"), &["hostIPs", "podIPs", "hostIP", "podIP", "qosClass"]);
-    if let Some(v) = o.pointer_mut("/spec/volumes").and_then(Value::as_array_mut) {
+    if scope == Scope::Problems
+        && let Some(v) = o.pointer_mut("/spec/volumes").and_then(Value::as_array_mut)
+    {
         v.retain(|v| v.get("persistentVolumeClaim").is_some());
     }
     for path in ["/spec/containers", "/spec/initContainers"] {
         for c in o.pointer_mut(path).and_then(Value::as_array_mut).into_iter().flatten() {
-            drop(Some(c), &CONTAINER);
+            if scope == Scope::Problems {
+                drop(Some(c), &CONTAINER);
+            } else {
+                drop(
+                    Some(c),
+                    &[
+                        "volumeMounts",
+                        "securityContext",
+                        "lifecycle",
+                        "terminationMessagePath",
+                        "terminationMessagePolicy",
+                        "imagePullPolicy",
+                    ],
+                );
+            }
         }
     }
     for path in ["/status/containerStatuses", "/status/initContainerStatuses"] {
@@ -318,15 +372,14 @@ pub fn check_namespace(ns: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| "that is not the name of a namespace".into())
 }
 
-pub async fn list(
+pub async fn list<T>(
     client: &Client,
-    kind: &str,
     api: &str,
     plural: &str,
     ns: Option<&str>,
     fields: Option<&str>,
-    slim: fn(&mut Value),
-) -> Result<Vec<Value>, String> {
+    project: impl Fn(Value) -> T,
+) -> Result<Vec<T>, String> {
     let url = match ns {
         Some(ns) => {
             check_namespace(ns)?;
@@ -350,18 +403,8 @@ pub async fn list(
             }
             page => page.map_err(|e| explain(&e))?,
         };
-        for mut o in page["items"].as_array_mut().map(std::mem::take).unwrap_or_default() {
-            // List items don't carry their kind.
-            o["kind"] = json!(kind);
-            if let Some(m) = o["metadata"].as_object_mut() {
-                m.remove("managedFields");
-            }
-            if let Some(s) = o["status"].as_object_mut() {
-                s.remove("images");
-            }
-            slim(&mut o);
-            all.push(o);
-        }
+        let items = page["items"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        all.extend(items.into_iter().map(&project));
         match st(&page, "/metadata/continue") {
             "" => return Ok(all),
             token => params = first.clone().continue_token(token),
@@ -377,6 +420,27 @@ pub fn used_by_pod<'a>(pod: &'a Value, kind: &str) -> Vec<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_follows_the_controller_not_the_first_reference() {
+        let s = Snapshot::empty();
+        let mut pod = json!({"kind":"Pod","metadata":{"namespace":"shop","name":"web-abc-x",
+        "labels":{"pod-template-hash":"abc"},"ownerReferences":[
+            {"kind":"Job","name":"other","controller":false},
+            {"kind":"ReplicaSet","name":"web-abc","controller":true}
+        ]}});
+        assert_eq!(s.owner(&pod), Ref::new("Deployment", "shop", "web"));
+        pod["metadata"]["ownerReferences"][1]["controller"] = json!(false);
+        assert_eq!(s.owner(&pod), Ref::of(&pod));
+    }
+
+    #[test]
+    fn missing_list_is_not_an_empty_list() {
+        let mut snapshot = Snapshot::empty();
+        snapshot.insert("Pod", vec![]);
+        assert!(snapshot.knows("Pod"));
+        assert!(!snapshot.knows("Service"));
+    }
 
     #[test]
     fn a_namespace_cannot_change_the_path() {

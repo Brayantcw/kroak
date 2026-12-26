@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "kroak"
-version = "1.1.0"
+version = "1.1.1-rc.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1565,6 +1565,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "similar",
+ "thiserror 2.0.21",
  "tokio",
  "vt100",
 ]

@@ -12,8 +12,17 @@ use kube::{
     api::LogParams,
     runtime::{WatchStreamExt, watcher},
 };
-use std::{collections::HashSet, pin::pin, time::Duration};
-use tokio::{sync::mpsc::Sender, task::JoinSet, time::sleep};
+use std::{
+    collections::HashMap,
+    pin::pin,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc::Sender, oneshot},
+    task::JoinSet,
+    time::sleep,
+};
 
 /// Each stream is a connection to the API server and a kubelet, so keep it reasonable.
 const MAX_STREAMS: usize = 100;
@@ -22,7 +31,7 @@ const MAX_LINE: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub struct Line {
-    pub source: u32,
+    pub source: u64,
     /// Unix nanoseconds.
     pub time: i64,
     pub text: Box<str>,
@@ -31,9 +40,11 @@ pub struct Line {
 pub enum LogEvent {
     /// A new source; ids count up from zero.
     Source {
+        id: u64,
         pod: String,
         container: String,
     },
+    Finished(u64),
     Lines(Vec<Line>),
     Note(String),
 }
@@ -62,6 +73,34 @@ impl Output {
     }
 }
 
+#[derive(Default)]
+struct PodRuns {
+    uid: String,
+    listed: bool,
+    // Dropping a sender cancels the follower, including during backoff.
+    runs: HashMap<String, (i64, Arc<oneshot::Sender<()>>)>,
+}
+
+#[derive(Default)]
+struct Registry(HashMap<String, PodRuns>);
+
+impl Registry {
+    fn apply(&mut self, name: String, uid: String) -> &mut PodRuns {
+        let pod = self.0.entry(name).or_default();
+        if pod.uid != uid {
+            *pod = PodRuns { uid, ..Default::default() };
+        }
+        pod.listed = true;
+        pod
+    }
+
+    fn delete(&mut self, name: &str, uid: Option<&str>) {
+        if self.0.get(name).is_some_and(|pod| Some(pod.uid.as_str()) == uid) {
+            self.0.remove(name);
+        }
+    }
+}
+
 pub async fn run(client: Client, target: Target, out: Output) {
     let pods: Api<Pod> = Api::namespaced_with(client.clone(), &target.ns, &Kind::Pods.resource());
     let logs: Api<v1::Pod> = Api::namespaced(client, &target.ns);
@@ -76,12 +115,18 @@ pub async fn run(client: Client, target: Target, out: Output) {
     let tail = if target.labels.is_none() { 2000 } else { 200 };
     let mut events = pin!(watcher(pods, config).default_backoff());
     let mut streams = JoinSet::new();
-    let mut seen = HashSet::new();
+    let mut slots: Vec<Weak<oneshot::Sender<()>>> = Vec::new();
+    let mut seen = Registry::default();
     let (mut sources, mut listed, mut warned) = (0, false, false);
     while let Some(event) = events.next().await {
         let pod = match event {
             Ok(watcher::Event::InitApply(p) | watcher::Event::Apply(p)) => p,
+            Ok(watcher::Event::Init) => {
+                seen.0.values_mut().for_each(|p| p.listed = false);
+                continue;
+            }
             Ok(watcher::Event::InitDone) => {
+                seen.0.retain(|_, p| p.listed);
                 if sources == 0 && !listed {
                     let text = if target.previous { "No previous container run" } else { "Waiting for containers…" };
                     out.send(LogEvent::Note(text.into())).await;
@@ -89,31 +134,45 @@ pub async fn run(client: Client, target: Target, out: Output) {
                 listed = true;
                 continue;
             }
-            Ok(_) => continue,
+            Ok(watcher::Event::Delete(p)) => {
+                seen.delete(&p.name_any(), p.uid().as_deref());
+                continue;
+            }
             Err(e) => {
                 out.send(LogEvent::Note(explain(&e))).await;
                 continue;
             }
         };
-        let (name, uid) = (pod.name_any(), pod.uid().unwrap_or_default());
+        let Some(uid) = pod.uid() else { continue };
+        let name = pod.name_any();
+        let state = seen.apply(name.clone(), uid);
         for (container, run, started) in pod.container_runs() {
             let wanted = target.container.as_deref().is_none_or(|c| c == container);
             let available = if target.previous { run > 0 } else { started };
-            if !wanted || !available || seen.contains(&(uid.clone(), container.clone(), run)) {
+            if !wanted || !available || state.runs.get(&container).is_some_and(|(n, _)| *n == run) {
                 continue;
             }
+            let restarted = state.runs.remove(&container).is_some();
             while streams.try_join_next().is_some() {}
-            if streams.len() >= MAX_STREAMS {
+            if slots.len() >= MAX_STREAMS {
+                slots.retain(|slot| slot.upgrade().is_some_and(|tx| !tx.is_closed()));
+            }
+            if slots.len() >= MAX_STREAMS {
                 if !warned {
                     out.send(LogEvent::Note(format!("Showing the first {MAX_STREAMS} containers only"))).await;
                     warned = true;
                 }
                 continue;
             }
-            // A restart seen live is read from its first line.
-            let restarted = seen.iter().any(|(u, c, _)| *u == uid && *c == container);
-            seen.insert((uid.clone(), container.clone(), run));
-            if !out.send(LogEvent::Source { pod: name.clone(), container: container.clone() }).await {
+            // A cancelled follower may still be sending its final event.
+            if streams.len() >= MAX_STREAMS {
+                streams.join_next().await;
+            }
+            let (cancel, cancelled) = oneshot::channel();
+            let cancel = Arc::new(cancel);
+            slots.push(Arc::downgrade(&cancel));
+            state.runs.insert(container.clone(), (run, cancel));
+            if !out.send(LogEvent::Source { id: sources, pod: name.clone(), container: container.clone() }).await {
                 return;
             }
             let params = LogParams {
@@ -124,55 +183,71 @@ pub async fn run(client: Client, target: Target, out: Output) {
                 tail_lines: (!restarted).then_some(tail),
                 ..Default::default()
             };
-            streams.spawn(follow(logs.clone(), name.clone(), run, params, sources, out.clone()));
+            let follower = follow(logs.clone(), name.clone(), state.uid.clone(), run, params, sources, out.clone());
+            let output = out.clone();
+            streams.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => {}
+                    _ = follower => {}
+                }
+                output.send(LogEvent::Finished(sources)).await;
+            });
             sources += 1;
         }
     }
 }
 
 /// Reads one container run to its end, reconnecting if the stream breaks early.
-async fn follow(api: Api<v1::Pod>, pod: String, run: i64, mut params: LogParams, source: u32, out: Output) {
+async fn follow(
+    api: Api<v1::Pod>,
+    pod: String,
+    uid: String,
+    run: i64,
+    mut params: LogParams,
+    source: u64,
+    out: Output,
+) {
     let mut last = 0;
     let mut failures = 0;
     loop {
         match api.log_stream(&pod, &params).await {
             Ok(stream) => {
-                failures = 0;
+                let before = last;
                 if !read(pin!(stream), source, &mut last, &out).await {
                     return;
                 }
+                if params.previous {
+                    return;
+                }
+                if last != before {
+                    failures = 0;
+                }
             }
             Err(e) => {
-                failures += 1;
-                if failures == 1 || failures == 5 {
+                let permanent = matches!(&e, kube::Error::Api(s) if matches!(s.code, 401 | 403 | 404));
+                if failures == 0 || permanent {
                     out.send(LogEvent::Note(format!("{pod}: {}", explain(&e)))).await;
                 }
-                if failures == 5 {
+                if permanent || params.previous {
                     return;
                 }
             }
         }
-        if params.previous {
-            return;
-        }
-        sleep(Duration::from_secs(1 << failures)).await;
-        // Did the container stop, or only the connection?
-        match api.get_opt(&pod).await {
-            Ok(None) => return,
-            Ok(Some(p)) => {
-                let status = p.status.unwrap_or_default();
-                let all = [status.container_statuses, status.init_container_statuses];
-                let running = all.into_iter().flatten().flatten().any(|c| {
-                    Some(&c.name) == params.container.as_ref()
-                        && c.restart_count as i64 == run
-                        && c.state.is_some_and(|s| s.running.is_some())
-                });
-                if !running && failures == 0 {
+        loop {
+            sleep(Duration::from_secs(1 << failures) + Duration::from_millis(source * 37 % 500)).await;
+            failures = (failures + 1).min(5);
+            match api.get_opt(&pod).await {
+                Ok(Some(p)) if same_run(&p, &uid, params.container.as_deref(), run) => break,
+                Ok(_) => return,
+                Err(e) if matches!(&e, kube::Error::Api(s) if matches!(s.code, 401 | 403)) => {
+                    out.send(LogEvent::Note(format!("{pod}: {}", explain(&e)))).await;
                     return;
                 }
+                Err(_) => continue,
             }
-            Err(_) => {}
         }
+
         if last > 0 {
             params.tail_lines = None;
             params.since_time = Timestamp::from_nanosecond(last as i128).ok();
@@ -180,8 +255,21 @@ async fn follow(api: Api<v1::Pod>, pod: String, run: i64, mut params: LogParams,
     }
 }
 
+fn same_run(pod: &v1::Pod, uid: &str, container: Option<&str>, run: i64) -> bool {
+    if pod.metadata.uid.as_deref() != Some(uid) {
+        return false;
+    }
+    let Some(status) = &pod.status else { return false };
+    let all = [&status.container_statuses, &status.init_container_statuses];
+    all.into_iter().flatten().flatten().any(|c| {
+        Some(c.name.as_str()) == container
+            && i64::from(c.restart_count) == run
+            && c.state.as_ref().is_some_and(|s| s.running.is_some() || s.waiting.is_some())
+    })
+}
+
 /// Sends whatever has arrived as one batch. Returns false if the UI is gone.
-async fn read(mut stream: impl AsyncBufRead + Unpin, source: u32, last: &mut i64, out: &Output) -> bool {
+async fn read(mut stream: impl AsyncBufRead + Unpin, source: u64, last: &mut i64, out: &Output) -> bool {
     // After a reconnect the server repeats lines from the same second.
     let resume = *last;
     let mut pending: Vec<u8> = vec![];
@@ -260,6 +348,39 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_cancels_only_the_old_follower() {
+        let mut registry = Registry::default();
+        let (tx, mut rx) = oneshot::channel();
+        registry.apply("web".into(), "old".into()).runs.insert("main".into(), (0, Arc::new(tx)));
+        registry.apply("web".into(), "old".into());
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        registry.apply("web".into(), "new".into());
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        registry.delete("web", Some("old"));
+        assert_eq!(registry.0["web"].uid, "new");
+        registry.delete("web", Some("new"));
+        assert!(registry.0.is_empty());
+    }
+
+    #[test]
+    fn reconnect_requires_the_same_pod_and_container_run() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.uid = Some("new".into());
+        pod.status = Some(v1::PodStatus {
+            container_statuses: Some(vec![v1::ContainerStatus {
+                name: "main".into(),
+                restart_count: 2,
+                state: Some(v1::ContainerState { running: Some(Default::default()), ..Default::default() }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        assert!(same_run(&pod, "new", Some("main"), 2));
+        assert!(!same_run(&pod, "old", Some("main"), 2));
+        assert!(!same_run(&pod, "new", Some("main"), 1));
+    }
 
     async fn lines(text: &str, mut last: i64) -> Vec<Line> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);

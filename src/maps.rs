@@ -6,7 +6,7 @@ use crate::{
     store::{Cell, Filter, Health, Row, Used, percent, pressure},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -236,7 +236,7 @@ impl ClusterMap {
         let (cpu, mem) = (Kind::Pods.column("CPU/R"), Kind::Pods.column("MEM/R"));
         for p in pods.iter().flat_map(|w| w.table.rows()) {
             // Finished pods hold no resources, and unscheduled ones have no node yet.
-            if p.health == Health::Done {
+            if p.terminal {
                 continue;
             }
             let Some(t) = by_name.get_mut(&**text(p, node)) else {
@@ -538,7 +538,7 @@ fn group_pods(pods: Option<&Watch>) -> HashMap<Arc<str>, Vec<Group>> {
     let (ready, owner) = (Kind::Pods.column("READY"), Kind::Pods.column("OWNER"));
     let mut groups: HashMap<(&str, &str, &str), Work> = HashMap::new();
     for p in pods.iter().flat_map(|w| w.table.rows()) {
-        let Some(labels) = p.labels.as_deref().filter(|_| p.health != Health::Done) else { continue };
+        let Some(labels) = p.labels.as_deref().filter(|_| !p.terminal) else { continue };
         let owner = text(p, owner);
         let w =
             groups.entry((&p.ns, labels, owner)).or_insert_with(|| Work { owner: owner.clone(), ..Work::default() });
@@ -560,11 +560,9 @@ fn add(a: Option<Used>, b: Option<Used>) -> Option<Used> {
 
 /// The workloads whose pods a plain `a=b,c=d` selector picks.
 fn behind(selector: &str, groups: &[Group]) -> Vec<Work> {
-    let want: Vec<&str> = selector.split(',').collect();
     let mut found: BTreeMap<Arc<str>, Work> = BTreeMap::new();
     for (labels, work) in groups {
-        let have: HashSet<&str> = labels.split(',').collect();
-        if want.iter().all(|w| have.contains(w)) {
+        if crate::domain::selectors::matches_pairs(selector, labels) {
             let sum = found
                 .entry(work.owner.clone())
                 .or_insert_with(|| Work { owner: work.owner.clone(), ..Work::default() });

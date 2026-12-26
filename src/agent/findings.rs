@@ -1,10 +1,14 @@
 //! Rules that turn a snapshot into a short list of what is wrong.
 
+pub use super::snapshot::ready as is_ready;
 use super::{
     age, redact,
-    snapshot::{Ref, Snapshot, arr, at, condition, matches, num, seen, selects, st, time, used_by_pod},
+    snapshot::{Ref, Snapshot, arr, at, condition, controller, num, seen, st, time, used_by_pod},
 };
-use crate::k8s::kinds::Kind;
+use crate::{
+    domain::selectors::{matches, selects},
+    k8s::kinds::Kind,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,10 +72,6 @@ pub struct Trouble {
     pub container: Option<String>,
     /// Unix seconds.
     pub since: i64,
-}
-
-pub fn is_ready(pod: &Value) -> bool {
-    condition(pod, "Ready").is_some_and(|c| c.0 == "True") && st(pod, "/metadata/deletionTimestamp").is_empty()
 }
 
 pub fn is_done(pod: &Value) -> bool {
@@ -304,7 +304,7 @@ fn pods(s: &Snapshot, out: &mut Vec<Finding>) {
     let (mut total, mut ready) = (BTreeMap::new(), BTreeMap::new());
     for p in s.all("Pod") {
         // Finished jobs are judged as a whole.
-        if arr(p, "/metadata/ownerReferences").iter().any(|o| st(o, "/kind") == "Job") && !is_running(p) {
+        if controller(p).is_some_and(|o| st(o, "/kind") == "Job") && !is_running(p) {
             continue;
         }
         let owner = s.owner(p);
@@ -452,7 +452,9 @@ fn jobs(s: &Snapshot, out: &mut Vec<Finding>) {
 pub fn behind<'a>(s: &'a Snapshot, service: &'a Value) -> impl Iterator<Item = &'a Value> {
     let selector = at(service, "/spec/selector");
     let here = s.here("Pod", st(service, "/metadata/namespace")).iter();
-    here.filter(move |p| matches(selector, at(p, "/metadata/labels")) && !is_done(p))
+    here.filter(move |p| {
+        matches(selector, at(p, "/metadata/labels")) && !crate::domain::scheduling::terminal(st(p, "/status/phase"))
+    })
 }
 
 fn services(s: &Snapshot, out: &mut Vec<Finding>) {

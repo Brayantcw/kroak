@@ -137,6 +137,9 @@ pub enum Health {
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub uid: Option<Box<str>>,
+    /// Pod phase, independent of the displayed container status.
+    pub terminal: bool,
     pub ns: Arc<str>,
     pub name: Arc<str>,
     pub created: i64,
@@ -332,6 +335,8 @@ pub mod tests {
 
     pub fn row(ns: &str, name: &str, restarts: i64) -> Row {
         Row {
+            uid: None,
+            terminal: false,
             ns: ns.into(),
             name: name.into(),
             created: 0,

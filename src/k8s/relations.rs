@@ -58,7 +58,7 @@ pub async fn run(w: Watcher) {
     let subject =
         Subject { kind: w.scope.source.unwrap_or(Kind::Pods), ns: w.scope.ns.clone().unwrap_or_default(), name };
     let update = match yaml::fetch(w.client.clone(), &subject).await {
-        Err(e) => Update::Error(e),
+        Err(e) => Update::Error(e.to_string()),
         Ok(object) => {
             let mut found = Relations::default();
             direct(&object, &subject.ns, &mut found);
@@ -71,7 +71,10 @@ pub async fn run(w: Watcher) {
 
 /// All relations of an object, as (relation, label, where it leads).
 /// Without a link, the relation says why a list could not be read.
-pub async fn find(client: &Client, subject: &Subject) -> Result<Vec<(String, String, Option<Link>)>, String> {
+pub async fn find(
+    client: &Client,
+    subject: &Subject,
+) -> super::error::ResourceResult<Vec<(String, String, Option<Link>)>> {
     let object = yaml::fetch(client.clone(), subject).await?;
     let mut found = Relations::default();
     direct(&object, &subject.ns, &mut found);
@@ -88,6 +91,8 @@ fn row(f: &Found) -> Op {
     let text = |s: &str| Cell::Text(s.into());
     let link = f.link.clone().unwrap_or_default();
     Op::Put(Row {
+        uid: None,
+        terminal: false,
         // Never shown; keeps a Pod and a Service of the same name apart, and groups kinds.
         ns: format!("{}/{}/{}/{}", link.kind, link.group, link.ns, f.relation).into(),
         name: f.label.as_str().into(),
@@ -266,8 +271,7 @@ async fn reverse(client: &Client, v: &Value, ns: &str, out: &mut Relations) {
             let kinds = if kind == "Pod" { &kinds[..1] } else { &kinds[..] };
             let mut lists = list_all(client, kinds, ns, out).await.into_iter();
             for s in lists.next().iter().flatten() {
-                let selector = s.pointer("/spec/selector").and_then(Value::as_object).filter(|s| !s.is_empty());
-                if selector.is_some_and(|s| s.iter().all(|(k, want)| labels.and_then(|l| l.get(k)) == Some(want))) {
+                if crate::domain::selectors::matches(s.pointer("/spec/selector"), labels) {
                     out.object("selected by", api_kind(&Kind::Services), ns, str(s, "/metadata/name"));
                 }
             }
