@@ -1,6 +1,6 @@
 //! What an object points at, and what points at it.
 
-use super::{client::explain, dynamic, kinds::Kind, watch::Update, watch::Watcher};
+use super::{actions::Subject, client::explain, dynamic, kinds::Kind, watch::Update, watch::Watcher};
 use crate::{
     store::{Cell, Health, Op, Row},
     yaml,
@@ -55,11 +55,8 @@ impl Relations {
 
 pub async fn run(w: Watcher) {
     let name = w.scope.fields.clone().unwrap_or_default();
-    let subject = super::actions::Subject {
-        kind: w.scope.source.unwrap_or(Kind::Pods),
-        ns: w.scope.ns.clone().unwrap_or_default(),
-        name,
-    };
+    let subject =
+        Subject { kind: w.scope.source.unwrap_or(Kind::Pods), ns: w.scope.ns.clone().unwrap_or_default(), name };
     let update = match yaml::fetch(w.client.clone(), &subject).await {
         Err(e) => Update::Error(e),
         Ok(object) => {
@@ -70,6 +67,21 @@ pub async fn run(w: Watcher) {
         }
     };
     let _ = w.tx.send((w.id, update)).await;
+}
+
+/// All relations of an object, as (relation, label, where it leads).
+/// Without a link, the relation says why a list could not be read.
+pub async fn find(client: &Client, subject: &Subject) -> Result<Vec<(String, String, Option<Link>)>, String> {
+    let object = yaml::fetch(client.clone(), subject).await?;
+    let mut found = Relations::default();
+    direct(&object, &subject.ns, &mut found);
+    reverse(client, &object, &subject.ns, &mut found).await;
+    Ok(found.0.into_iter().map(|f| (f.relation, f.label, f.link)).collect())
+}
+
+/// Kind and name of everything a pod uses.
+pub fn pod_uses(pod: &Value) -> Vec<(&'static str, &str)> {
+    pod.pointer("/spec").map_or(vec![], |s| uses(s).into_iter().map(|(_, (_, kind), name)| (kind, name)).collect())
 }
 
 fn row(f: &Found) -> Op {
